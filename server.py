@@ -19,6 +19,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from claude_diag import apply_claude_shell_fix, run_claude_diagnostics
 from diagnostics import (
     build_router_wizard,
     compute_health_and_blame,
@@ -184,6 +185,8 @@ class NetworkMonitor:
         }
         self.proxy_info = detect_proxy_info()
         self.mac_audit = None
+        self.claude_diag = None
+        self.claude_diag_running = False
         self.domains_summary = self.store.get_domains_summary(24)
 
         self.ping_seq = 0
@@ -384,6 +387,29 @@ class NetworkMonitor:
 
         threading.Thread(target=_do, daemon=True).start()
         return True
+
+    def get_claude_diag(self, force=False):
+        with self.lock:
+            if not force and self.claude_diag is not None:
+                return self.claude_diag
+            if self.claude_diag_running and self.claude_diag is not None:
+                return self.claude_diag
+            self.claude_diag_running = True
+        try:
+            res = run_claude_diagnostics()
+            with self.lock:
+                self.claude_diag = res
+            return res
+        finally:
+            with self.lock:
+                self.claude_diag_running = False
+
+    def apply_claude_env_fix(self, mode="apply"):
+        res = apply_claude_shell_fix(mode=mode)
+        if res.get("ok"):
+            # Refresh cached diagnosis in background so UI reflects updated ~/.zshrc
+            threading.Thread(target=self.get_claude_diag, kwargs={"force": True}, daemon=True).start()
+        return res
 
     def apply_dns_fix(self, mode="optimize"):
         """Safe DNS fix via networksetup (set AliDNS+DNSPod or revert to DHCP)."""
@@ -862,6 +888,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html"):
             self._serve_file("index.html", "text/html; charset=utf-8")
+        elif path in ("/claude", "/claude.html"):
+            self._serve_file("claude.html", "text/html; charset=utf-8")
         elif path in ("/research", "/research.html"):
             self._serve_file("research.html", "text/html; charset=utf-8")
         elif path == "/styles.css":
@@ -870,6 +898,9 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_file("app.js", "application/javascript; charset=utf-8")
         elif path == "/api/state":
             self._send_json(MONITOR.get_state())
+        elif path == "/api/claude/diag":
+            force = qs.get("force", ["0"])[0] == "1"
+            self._send_json(MONITOR.get_claude_diag(force=force))
         elif path == "/api/history":
             hours = int(qs.get("hours", ["24"])[0] or "24")
             self._send_json(MONITOR.store.get_history(hours))
@@ -913,6 +944,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/fix/dns":
             mode = body.get("mode", "optimize")
             self._send_json(MONITOR.apply_dns_fix(mode))
+        elif path == "/api/claude/diag":
+            self._send_json(MONITOR.get_claude_diag(force=True))
+        elif path == "/api/claude/fix-env":
+            mode = body.get("mode", "apply")
+            self._send_json(MONITOR.apply_claude_env_fix(mode))
         elif path == "/api/domains":
             res = MONITOR.store.add_domain(
                 body.get("name", ""),

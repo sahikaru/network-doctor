@@ -55,7 +55,12 @@
   - **「存为基准」**：优化前保存当前无线参数与 30 包 Ping 曲线；
   - **「30 包复测」**：改完路由器后一键发起 6 秒纯净同口径采样，将**优化前（红线）vs 优化后（蓝线）**叠加在同一张图表和对比明细表里，直观验收延迟、峰值、抖动、协商速率与底噪的改善幅度。
 
-### 6. Mac 本机网络一键体检 & 内置竞品调研页
+### 6. Claude Code 专项网络与防风控诊断页（`/claude`）
+- **出口 IP 纯净度与风险体检**（对标 `ip.net.coffee/claude`）：自动核验当前出口 IP 归属、住宅/机房/商业广播特征、ISP/ASN、Cloudflare 出口一致性与本机 IPv6 泄露风险。
+- **全量 10 大域名矩阵探测**：一次性并发探测 `api.anthropic.com`、`claude.ai`、`platform.claude.com`、`claude.com`、`console.anthropic.com`、`downloads.claude.ai`、`storage.googleapis.com`、`statsig.anthropic.com`、`o1158394.ingest.us.sentry.io`、`http-intake.logs.us5.datadoghq.com`，核对连通性、Cloudflare 403 盾与 CDN 机房一致性。
+- **手动 / 自动修复 + 一键复制给 AI 的 TODO**：每条问题均附带手动步骤、安全项一键自动修复（如带自动备份写入 `~/.zshrc` 环境变量）以及可直接复制发给 AI 执行的 TODO Prompt。
+
+### 7. Mac 本机网络一键体检 & 内置竞品调研页
 - **Mac 本机体检**：自动检查 Wi-Fi 首选网络排序（排查 2.4G 排在 5G 前面导致休眠/重启掉回 2.4G）、UDP DNS 响应速度对比（阿里 `223.5.5.5` / 腾讯 `119.29.29.29` / `114` / Cloudflare `1.1.1.1`，支持一键修改或复制命令）、系统代理与 TUN 分流状态。
 - **内置竞品调研页**（`/research`）：对比拆解 WiFi Explorer、NetSpot、Ubiquiti WiFiman、Orb、PingPlotter、LanFi、macOS 无线诊断与 Cellular-Z 的界面与小白可用度。
 
@@ -84,6 +89,7 @@ cd network-doctor
 启动成功后，打开浏览器访问：
 
 - **主诊断面板**：`http://127.0.0.1:8799`
+- **Claude Code 专项诊断页**：`http://127.0.0.1:8799/claude`
 - **竞品调研页**：`http://127.0.0.1:8799/research`
 - **直达 24h 域名视图**：`http://127.0.0.1:8799/?view=watch24`
 
