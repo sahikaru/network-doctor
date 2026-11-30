@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Network Doctor · 家庭 Wi-Fi 实时诊断与 24h 域名监控</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-wrap">
+        <span id="liveDot" class="live-dot"></span>
+        <span class="brand-title">Network Doctor</span>
+        <span id="statusBadge" class="meta-pill">连接中...</span>
+        <span id="awdlBadge" class="meta-pill muted">AWDL 检测中</span>
+      </div>
+      <div class="toolbar">
+        <div class="view-tabs" role="tablist">
+          <button class="tab-btn active" data-view="all">全部总览</button>
+          <button class="tab-btn" data-view="health">体检与向导</button>
+          <button class="tab-btn" data-view="watch24">24h与域名</button>
+          <button class="tab-btn" data-view="diag">频谱与延迟</button>
+          <button class="tab-btn" data-view="compare">前后对比</button>
+        </div>
+        <button id="btnScan" class="act-btn">扫描频谱</button>
+        <button id="btnPause" class="act-btn">暂停 Ping</button>
+        <button id="btnSaveBaseline" class="act-btn primary">存为基准</button>
+        <button id="btnBurstAfter" class="act-btn accent">30包复测</button>
+        <a href="/research" class="act-btn" style="text-decoration:none;">竞品调研</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+    <div id="errorBanner" class="error-banner hidden"></div>
+
+    <!-- ==================== SECTION 0: 健康总分 + 三段式定责 ==================== -->
+    <section id="sectionHealth" class="view-section">
+      <div class="health-grid">
+        <!-- P0-1: Orb-style 0-100 Score Card -->
+        <div class="panel health-score-panel">
+          <div class="panel-head-row" style="margin-bottom:10px;">
+            <div>
+              <div class="panel-title">一键网络健康总分</div>
+              <div class="panel-sub" style="margin-bottom:0;" id="healthGradeSub">正在综合评估无线、稳定度与海外服务...</div>
+            </div>
+            <span class="mode-pill" id="scoreBadge">-- 分</span>
+          </div>
+          <div class="score-body">
+            <div class="score-ring-wrap" id="scoreRing"></div>
+            <div class="sub-scores">
+              <div class="sub-bar-item">
+                <div class="sub-bar-head"><span>无线信号与信道</span><strong id="subWireless">--</strong></div>
+                <div class="bar-track"><div class="bar-fill" id="barWireless" style="width:0%"></div></div>
+              </div>
+              <div class="sub-bar-item">
+                <div class="sub-bar-head"><span>内网延迟与稳定</span><strong id="subStability">--</strong></div>
+                <div class="bar-track"><div class="bar-fill" id="barStability" style="width:0%"></div></div>
+              </div>
+              <div class="sub-bar-item">
+                <div class="sub-bar-head"><span>宽带与海外/AI服务</span><strong id="subServices">--</strong></div>
+                <div class="bar-track"><div class="bar-fill" id="barServices" style="width:0%"></div></div>
+              </div>
+            </div>
+          </div>
+          <div class="plain-cards" id="plainCards"></div>
+        </div>
+
+        <!-- P0-2: 3-Segment Blame Pipeline -->
+        <div class="panel blame-panel">
+          <div class="panel-head-row" style="margin-bottom:10px;">
+            <div>
+              <div class="panel-title">三段式「卡顿定责」链路图</div>
+              <div class="panel-sub" style="margin-bottom:0;">一眼区分卡顿来自：室内 Wi-Fi、运营商宽带、还是代理 / 海外节点</div>
+            </div>
+            <span class="meta-pill muted" id="blameModeTag">实时定责</span>
+          </div>
+          <div class="pipeline-track" id="blamePipeline"></div>
+          <div class="blame-verdict" id="blameVerdict">正在采集各链路延迟...</div>
+        </div>
+      </div>
+
+      <!-- P0-3 Router Wizard + P1-2 Mac Local Audit -->
+      <div class="assist-grid">
+        <!-- P0-3: Router Brand Detection + 3-Step Wizard -->
+        <div class="panel wizard-panel">
+          <div class="panel-head-row">
+            <div>
+              <div class="panel-title">路由器识别与 3 步修改向导</div>
+              <div class="panel-sub" id="routerMetaSub">正在识别网关设备厂商...</div>
+            </div>
+            <a id="routerAdminBtn" href="http://192.168.1.1" target="_blank" rel="noopener" class="mini-btn accent-link">打开后台 ↗</a>
+          </div>
+          <div class="router-chips" id="routerChips"></div>
+          <ol class="wizard-steps" id="wizardSteps"></ol>
+          <div class="wizard-footer">
+            <span class="wizard-hint" id="wizardAppHint">--</span>
+            <button id="btnWizardVerify" class="act-btn accent">我改好了，立即 30 包验收</button>
+          </div>
+        </div>
+
+        <!-- P1-2: Mac Local Network Audit -->
+        <div class="panel audit-panel">
+          <div class="panel-head-row">
+            <div>
+              <div class="panel-title">Mac 本机网络体检与修复</div>
+              <div class="panel-sub">检查 Wi-Fi 首选排序、DNS 解析速度与代理/TUN 分流冲突</div>
+            </div>
+            <button id="btnReAudit" class="mini-btn">重新体检</button>
+          </div>
+          <div class="audit-list" id="auditList">
+            <div class="muted-empty">正在执行本机网络体检...</div>
+          </div>
+          <div class="dns-bench-row" id="dnsBenchRow"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="section-divider" data-div="watch24"></div>
+
+    <!-- ==================== SECTION 1: 24小时域名监控 & 延迟趋势事件日志 ==================== -->
+    <section id="sectionWatch24" class="view-section">
+      <div class="section-header-row">
+        <div>
+          <h2 class="section-main-title">24 小时关键域名持续监测 &amp; 延迟趋势日志</h2>
+        </div>
+        <div class="cmp-controls">
+          <div class="view-tabs" id="hoursTabs">
+            <button class="tab-btn" data-hours="1">近 1h</button>
+            <button class="tab-btn" data-hours="6">近 6h</button>
+            <button class="tab-btn active" data-hours="24">近 24h</button>
+          </div>
+          <button id="btnProbeDomains" class="act-btn primary">立即全部探测</button>
+        </div>
+      </div>
+
+      <!-- Domain Watchlist Panel -->
+      <div class="panel">
+        <div class="panel-head-row" style="margin-bottom:14px;">
+          <div>
+            <div class="panel-title">关键海外 / AI / 自定义网站 24h 可用率与延迟（每 30 秒自动探测）</div>
+            <div class="panel-sub" style="margin-bottom:0;">点击任意卡片可查看 24h 延迟曲线；下方直接输入任意域名（如 example.com）即可添加监控</div>
+          </div>
+        </div>
+
+        <div class="domain-grid" id="domainGrid"></div>
+
+        <!-- Selected domain 24h latency chart -->
+        <div class="domain-detail-box" id="domainDetailBox">
+          <div class="panel-head-row" style="margin-bottom:8px;">
+            <div class="detail-title" id="domainChartTitle">域名延迟曲线</div>
+            <div class="section-meta" id="domainChartMeta">--</div>
+          </div>
+          <div id="domainTrendChart"></div>
+        </div>
+
+        <!-- Inline Add Domain Form -->
+        <form id="addDomainForm" class="add-domain-bar">
+          <input type="text" id="inDomName" placeholder="显示名称（选填，留空自动用域名）" />
+          <input type="text" id="inDomUrl" placeholder="输入域名或 URL（如 example.com 或 https://...）" required />
+          <select id="inDomMode">
+            <option value="auto">跟随系统代理 (推荐)</option>
+            <option value="direct">强制直连</option>
+          </select>
+          <button type="submit" class="act-btn accent">+ 添加 24h 监控</button>
+        </form>
+      </div>
+
+      <!-- P1-3: 24h Latency Rollup Trend + Spike Event Log -->
+      <div class="history-grid">
+        <div class="panel">
+          <div class="panel-head-row">
+            <div>
+              <div class="panel-title" id="histTrendTitle">24 小时内网/公网延迟趋势（SQLite 持久化）</div>
+              <div class="panel-sub">每 30 秒归档均值、峰值与健康分，排查晚高峰拥堵与周期性抖动</div>
+            </div>
+            <span class="scan-age" id="histCountBadge">0 条记录</span>
+          </div>
+          <div id="historyTrendChart"></div>
+          <div class="legend-row" style="margin-top:10px;">
+            <span class="legend-item"><span class="swatch-line" style="background:#4da3ff;"></span>网关均值 (ms)</span>
+            <span class="legend-item"><span class="swatch-line" style="background:#f87171;"></span>网关峰值 (ms)</span>
+            <span class="legend-item"><span class="swatch-line" style="background:#34d399;"></span>国内公网 223.5.5.5 (ms)</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head-row">
+            <div>
+              <div class="panel-title">异常毛刺 &amp; 断流事件日志</div>
+              <div class="panel-sub">自动记录 ≥25ms 毛刺、丢包、信道切换与域名超时</div>
+            </div>
+            <span class="scan-age" id="eventCountBadge">0 条事件</span>
+          </div>
+          <div class="event-list" id="eventList">
+            <div class="muted-empty">目前一切平稳，暂无异常毛刺或断流事件。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="section-divider" data-div="diag"></div>
+
+    <!-- ==================== SECTION 2: 实时无线诊断 (图1动态版) ==================== -->
+    <section id="sectionDiag" class="view-section">
+      <div class="section-header-row">
+        <h2 class="section-main-title">实时 Wi-Fi 无线诊断</h2>
+        <div class="section-meta" id="diagMeta">CoreWLAN · 实时采样</div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">当前频段与信道</div>
+          <div class="kpi-val" id="kpiChannel">--</div>
+          <div class="kpi-sub" id="kpiChannelSub">正在采集无线参数...</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">信号 / 底噪 (SNR)</div>
+          <div class="kpi-val" id="kpiRssi">-- / --</div>
+          <div class="kpi-sub" id="kpiRssiSub">--</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">协商速率 / MCS</div>
+          <div class="kpi-val" id="kpiRate">-- M</div>
+          <div class="kpi-sub" id="kpiRateSub">--</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">网关 Ping 抖动</div>
+          <div class="kpi-val" id="kpiPing">-- ms</div>
+          <div class="kpi-sub" id="kpiPingSub">--</div>
+        </div>
+      </div>
+
+      <!-- Panel 1.1: 5GHz Spectrum -->
+      <div class="panel">
+        <div class="panel-head-row">
+          <div>
+            <div class="panel-title" id="spectrumTitle">1. 实测 5GHz 信道频谱占用（36–64 vs 149–165）</div>
+            <div class="panel-sub" id="spectrumSub">来源：macOS CoreWLAN 实时扫描，越靠上信号越强、同频抢占越明显（悬停可查看详情）</div>
+          </div>
+          <div class="scan-age" id="scanAge">等待扫描...</div>
+        </div>
+        <div class="chart-wrap">
+          <div id="spectrumChart"></div>
+          <div id="spectrumTooltip" class="svg-tooltip hidden"></div>
+        </div>
+        <div class="legend-row" id="spectrumLegend"></div>
+        <div class="neighbors-24g" id="neighbors24g"></div>
+      </div>
+
+      <!-- Panel 1.2: Live Ping -->
+      <div class="panel">
+        <div class="panel-head-row">
+          <div>
+            <div class="panel-title" id="livePingTitle">2. 局域网网关实时延迟（最近 30 次 Ping · 0.2s 间隔）</div>
+            <div class="panel-sub" id="livePingSub">正在建立网关 Ping 流...</div>
+          </div>
+          <div class="inet-chip" id="inetChip">公网 223.5.5.5：-- ms</div>
+        </div>
+        <div class="chart-wrap">
+          <div id="livePingChart"></div>
+        </div>
+        <div class="footnote" id="diagFootnote">正在分析无线环境根因...</div>
+      </div>
+    </section>
+
+    <div class="section-divider" data-div="compare"></div>
+
+    <!-- ==================== SECTION 3: 优化前后对比 (图2动态版) ==================== -->
+    <section id="sectionCompare" class="view-section">
+      <div class="section-header-row">
+        <h2 class="section-main-title" id="cmpTitle">Wi-Fi 优化前后实测对比</h2>
+        <div class="cmp-controls">
+          <span class="section-meta" id="cmpMeta">同口径 30 包 0.2s 采样</span>
+          <button id="btnLockAfter" class="mini-btn" title="将当前实时结果锁定为优化后快照">锁定当前为优化后</button>
+          <button id="btnLiveAfter" class="mini-btn hidden" title="恢复与实时流动态对比">切回实时对比</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">网关平均延迟</div>
+          <div class="kpi-val blue" id="cmpAvg">-- ms</div>
+          <div class="kpi-sub" id="cmpAvgSub">--</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">网关峰值延迟</div>
+          <div class="kpi-val blue" id="cmpMax">-- ms</div>
+          <div class="kpi-sub" id="cmpMaxSub">--</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">延迟抖动 (stddev)</div>
+          <div class="kpi-val blue" id="cmpStd">-- ms</div>
+          <div class="kpi-sub" id="cmpStdSub">--</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">协商速率 / 底噪</div>
+          <div class="kpi-val blue" id="cmpRateNoise">--</div>
+          <div class="kpi-sub" id="cmpRateNoiseSub">--</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title" id="cmpChartTitle">局域网网关延迟曲线对比（30 次连续 Ping）</div>
+        <div class="panel-sub" id="cmpChartSub">--</div>
+        <div class="chart-wrap">
+          <div id="cmpPingChart"></div>
+        </div>
+        <div class="legend-col" id="cmpLegend"></div>
+      </div>
+
+      <div class="table-section-head">
+        优化前后实测对比（30 包 × 0.2s Ping <span class="code-pill" id="cmpGwPill">192.168.1.1</span>）
+      </div>
+      <div class="table-wrap">
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th style="width:18%;">指标</th>
+              <th style="width:25%;" id="thBefore">优化前基准</th>
+              <th style="width:25%;" id="thAfter">优化后（实时）</th>
+              <th style="width:32%;">变化</th>
+            </tr>
+          </thead>
+          <tbody id="cmpTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
