@@ -469,6 +469,7 @@
         const gCls = dom.group === "Antigravity 核心" ? "ag" : dom.group === "Gemini / AI Studio" ? "gem" : "";
         let stCls = "ok", stTxt = `✓ HTTP ${dom.statusCode}`;
         if (dom.geoBlocked) { stCls = "bad"; stTxt = "✕ 地区不支持"; }
+        else if (dom.googleSorry) { stCls = "warn"; stTxt = "⚠ Google 风控页"; }
         else if (!dom.ok) { stCls = "bad"; stTxt = "✕ 不可达"; }
         const latColor = !dom.ok ? "#fca5a5" : dom.latencyMs >= 1000 ? "#fcd34d" : "#6ee7b7";
         return `

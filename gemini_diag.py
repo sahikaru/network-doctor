@@ -187,16 +187,20 @@ def _probe_single_gemini_domain(item, proxy_url, timeout=8.0):
         pop = _extract_edge_pop(hdrs)
         loc = hdrs.get("Location") or hdrs.get("location") or ""
         geo_blocked = bool(re.search(r"faq|unsupported|not-available|available_regions", loc, re.I))
+        google_sorry = "/sorry/" in loc.lower()
         # On Google API endpoints, 400/401/403/404/301/302 (not pointing to unsupported) prove reachability
         reachable = (not geo_blocked) and code in (200, 204, 301, 302, 303, 307, 308, 400, 401, 403, 404, 405, 429)
         return {
             **item,
             "ok": reachable,
             "geoBlocked": geo_blocked,
+            "googleSorry": google_sorry,
             "statusCode": code,
             "latencyMs": ms,
             "edgePop": pop,
-            "error": f"被重定向至不支持地区页 ({loc[:45]})" if geo_blocked else ("" if reachable else f"HTTP {code}"),
+            "error": "触发 Google /sorry IP 滥用风控页（共享机房 IP 常见）"
+            if google_sorry
+            else (f"被重定向至不支持地区页 ({loc[:45]})" if geo_blocked else ("" if reachable else f"HTTP {code}")),
         }
     except Exception as e:
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -242,6 +246,7 @@ def _check_google_internal_geoip(proxy_url):
     except urllib.error.HTTPError as e:
         loc = (getattr(e, "headers", None) or {}).get("Location") or ""
         res["geminiRedirect"] = loc[:80] if loc else f"HTTP {e.code}"
+        res["googleSorry"] = "/sorry/" in loc.lower()
         if re.search(r"faq|unsupported|not-available|ineligible", loc, re.I):
             res["geminiEligible"] = False
         elif e.code in (301, 302, 303, 307, 308):
