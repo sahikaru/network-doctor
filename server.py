@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from claude_diag import apply_claude_shell_fix, run_claude_diagnostics
+from gemini_diag import apply_gemini_shell_fix, run_gemini_diagnostics
 from diagnostics import (
     build_router_wizard,
     compute_health_and_blame,
@@ -187,6 +188,8 @@ class NetworkMonitor:
         self.mac_audit = None
         self.claude_diag = None
         self.claude_diag_running = False
+        self.gemini_diag = None
+        self.gemini_diag_running = False
         self.domains_summary = self.store.get_domains_summary(24)
 
         self.ping_seq = 0
@@ -407,8 +410,29 @@ class NetworkMonitor:
     def apply_claude_env_fix(self, mode="apply"):
         res = apply_claude_shell_fix(mode=mode)
         if res.get("ok"):
-            # Refresh cached diagnosis in background so UI reflects updated ~/.zshrc
             threading.Thread(target=self.get_claude_diag, kwargs={"force": True}, daemon=True).start()
+        return res
+
+    def get_gemini_diag(self, force=False):
+        with self.lock:
+            if not force and self.gemini_diag is not None:
+                return self.gemini_diag
+            if self.gemini_diag_running and self.gemini_diag is not None:
+                return self.gemini_diag
+            self.gemini_diag_running = True
+        try:
+            res = run_gemini_diagnostics()
+            with self.lock:
+                self.gemini_diag = res
+            return res
+        finally:
+            with self.lock:
+                self.gemini_diag_running = False
+
+    def apply_gemini_env_fix(self, mode="apply"):
+        res = apply_gemini_shell_fix(mode=mode)
+        if res.get("ok"):
+            threading.Thread(target=self.get_gemini_diag, kwargs={"force": True}, daemon=True).start()
         return res
 
     def apply_dns_fix(self, mode="optimize"):
@@ -890,6 +914,8 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_file("index.html", "text/html; charset=utf-8")
         elif path in ("/claude", "/claude.html"):
             self._serve_file("claude.html", "text/html; charset=utf-8")
+        elif path in ("/gemini", "/gemini.html"):
+            self._serve_file("gemini.html", "text/html; charset=utf-8")
         elif path in ("/research", "/research.html"):
             self._serve_file("research.html", "text/html; charset=utf-8")
         elif path == "/styles.css":
@@ -901,6 +927,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/claude/diag":
             force = qs.get("force", ["0"])[0] == "1"
             self._send_json(MONITOR.get_claude_diag(force=force))
+        elif path == "/api/gemini/diag":
+            force = qs.get("force", ["0"])[0] == "1"
+            self._send_json(MONITOR.get_gemini_diag(force=force))
         elif path == "/api/history":
             hours = int(qs.get("hours", ["24"])[0] or "24")
             self._send_json(MONITOR.store.get_history(hours))
@@ -949,6 +978,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/claude/fix-env":
             mode = body.get("mode", "apply")
             self._send_json(MONITOR.apply_claude_env_fix(mode))
+        elif path == "/api/gemini/diag":
+            self._send_json(MONITOR.get_gemini_diag(force=True))
+        elif path == "/api/gemini/fix-env":
+            mode = body.get("mode", "apply")
+            self._send_json(MONITOR.apply_gemini_env_fix(mode))
         elif path == "/api/domains":
             res = MONITOR.store.add_domain(
                 body.get("name", ""),

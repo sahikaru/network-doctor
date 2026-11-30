@@ -60,7 +60,12 @@
 - **全量 10 大域名矩阵探测**：一次性并发探测 `api.anthropic.com`、`claude.ai`、`platform.claude.com`、`claude.com`、`console.anthropic.com`、`downloads.claude.ai`、`storage.googleapis.com`、`statsig.anthropic.com`、`o1158394.ingest.us.sentry.io`、`http-intake.logs.us5.datadoghq.com`，核对连通性、Cloudflare 403 盾与 CDN 机房一致性。
 - **手动 / 自动修复 + 一键复制给 AI 的 TODO**：每条问题均附带手动步骤、安全项一键自动修复（如带自动备份写入 `~/.zshrc` 环境变量）以及可直接复制发给 AI 执行的 TODO Prompt。
 
-### 7. Mac 本机网络一键体检 & 内置竞品调研页
+### 7. Gemini / Google Antigravity 地区与防泄露专项诊断页（`/gemini`）
+- **Google 内部 GeoIP（防“送中”）交叉检测**：比对外部 IP 库归属与 Google 内部真实 `GL` 判定，以及 `gemini.google.com` / `aistudio.google.com` 地区资格，专查「国外 IP 仍报 Location Not Supported」。
+- **Clash Google 接口直连泄露审计**：自动抓拍通用规则把 `mtalk.google.com`、`dl.google.com`、`safebrowsing-cache.google.com`、`googleapis.cn`、`play.googleapis.com` 漏进直连，同时核查 Antigravity 必备的 TUN 接管、IPv6 泄露与 UDP 443 (QUIC) 屏蔽。
+- **全量 12 域名矩阵 + 手动/自动修复 + AI TODO**：覆盖 `antigravity.google`、`antigravity-unleash.goog`、`cloudcode-pa.googleapis.com`、`daily-cloudcode-pa.googleapis.com`、`generativelanguage.googleapis.com`、`oauth2.googleapis.com` 等 12 个端点，每项均支持一键复制给 AI 执行的 TODO 清单。
+
+### 8. Mac 本机网络一键体检 & 内置竞品调研页
 - **Mac 本机体检**：自动检查 Wi-Fi 首选网络排序（排查 2.4G 排在 5G 前面导致休眠/重启掉回 2.4G）、UDP DNS 响应速度对比（阿里 `223.5.5.5` / 腾讯 `119.29.29.29` / `114` / Cloudflare `1.1.1.1`，支持一键修改或复制命令）、系统代理与 TUN 分流状态。
 - **内置竞品调研页**（`/research`）：对比拆解 WiFi Explorer、NetSpot、Ubiquiti WiFiman、Orb、PingPlotter、LanFi、macOS 无线诊断与 Cellular-Z 的界面与小白可用度。
 
@@ -90,6 +95,7 @@ cd network-doctor
 
 - **主诊断面板**：`http://127.0.0.1:8799`
 - **Claude Code 专项诊断页**：`http://127.0.0.1:8799/claude`
+- **Gemini / Antigravity 专项诊断页**：`http://127.0.0.1:8799/gemini`
 - **竞品调研页**：`http://127.0.0.1:8799/research`
 - **直达 24h 域名视图**：`http://127.0.0.1:8799/?view=watch24`
 
