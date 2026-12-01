@@ -12,11 +12,11 @@
     --surface-2: #1a1c24;
     --surface-3: #21242f;
     --border: #262936;
-    --border-strong: #35394a;
-    --text: #f3f4f6;
-    --dim: #9ca3af;
-    --muted: #71717a;
-    --blue: #4da3ff;
+    --border-strong: #373c4f;
+    --text: #f8fafc;
+    --dim: #b0b8c9;
+    --muted: #8d96ab;
+    --blue: #58a6ff;
     --green: #34d399;
     --amber: #fbbf24;
     --red: #ff6b6b;
@@ -28,8 +28,9 @@
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Display", "Helvetica Neue", sans-serif;
+    font-size: 14px;
     -webkit-font-smoothing: antialiased;
-    line-height: 1.6;
+    line-height: 1.65;
     padding-bottom: 92px;
   }
 
@@ -66,21 +67,22 @@
   .site-link {
     color: var(--dim);
     text-decoration: none;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 500;
-    padding: 4px 10px;
+    padding: 5px 12px;
     border-radius: 6px;
     white-space: nowrap;
     transition: all 0.15s ease;
   }
   .site-link:hover { color: var(--text); }
-  .site-link.active { background: #262936; color: var(--text); font-weight: 600; }
+  .site-link.active { background: #272b3a; color: #ffffff; font-weight: 700; }
   .nav-brand {
     display: flex;
     align-items: center;
     gap: 10px;
-    font-weight: 700;
-    font-size: 15px;
+    font-weight: 800;
+    font-size: 16px;
+    color: #ffffff;
   }
   .badge-tag {
     font-family: var(--mono);

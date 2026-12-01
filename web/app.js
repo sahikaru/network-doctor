@@ -240,7 +240,7 @@
     const highNeighborCount = diag.highBandNeighborCount || 0;
 
     $("spectrumTitle").textContent =
-      `1. 实测 5GHz 信道频谱占用（36–64 ${lowCount >= 3 ? "拥堵" : "低频"} vs 149–165 ${highNeighborCount === 0 ? "黄金空位" : "高频"}）`;
+      `5G 信道拥堵分布（36–64 ${lowCount >= 3 ? "拥堵" : "低频"} · 149–165 ${highNeighborCount === 0 ? "完全空闲" : "高频"}）`;
 
     if (state.lastScanAt) {
       const ago = Math.max(0, Math.round(Date.now() / 1000 - state.lastScanAt));
@@ -624,7 +624,7 @@
   function renderHistorySection(hist) {
     const pts = hist.points || [];
     const evs = hist.events || [];
-    $("histTrendTitle").textContent = `近 ${hist.hours} 小时内网/公网延迟趋势（SQLite 持久化）`;
+    $("histTrendTitle").textContent = `近 ${hist.hours} 小时网关与公网延迟`;
     $("histCountBadge").textContent = `${pts.length} 条记录`;
     $("eventCountBadge").textContent = `${evs.length} 条事件`;
 
@@ -745,7 +745,7 @@
 
     renderSpectrum(state);
 
-    $("livePingTitle").textContent = `2. 局域网网关实时延迟（最近 ${state.pingWindow} 次 Ping ${state.gateway} · ${state.pingInterval}s 间隔）`;
+    $("livePingTitle").textContent = `路由器实时延迟（最近 ${state.pingWindow} 次测速 · ${state.gateway}）`;
     $("livePingSub").textContent = hasPing
       ? `${pStats.lossPct}% 丢包 · 区间 ${pStats.min.toFixed(2)}–${pStats.max.toFixed(2)} ms，均值 ${pStats.avg.toFixed(2)} ms，抖动 ${pStats.stddev.toFixed(2)} ms`
       : "正在采集首批数据包...";
