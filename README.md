@@ -10,6 +10,25 @@
 
 ---
 
+## 界面预览
+
+### 1. 一键健康总分 · 三段式「卡顿定责」 · 路由器 3 步向导 & Mac 本机体检
+![主诊断面板总览](docs/screenshots/01-dashboard-overview.png)
+
+### 2. 24 小时关键域名持续监测 & SQLite 延迟趋势日志
+![24h 关键域名与延迟趋势](docs/screenshots/02-watch24-monitor.png)
+
+### 3. 实时 5GHz 频谱占用（36–64 拥堵 vs 149–165 黄金空位）& 30 包网关延迟流
+![实时 5GHz 频谱与网关延迟](docs/screenshots/03-wifi-spectrum.png)
+
+### 4. Claude Code 专项网络与防风控诊断（`/claude`）
+![Claude Code 诊断页](docs/screenshots/04-claude-diag.png)
+
+### 5. Gemini / Google Antigravity 地区防送中与接口防泄露诊断（`/gemini`）
+![Gemini / Antigravity 诊断页](docs/screenshots/05-gemini-diag.png)
+
+---
+
 ## 为什么做 Network Doctor？
 
 市面上现有的网络工具往往陷入「两极割裂」：
@@ -154,6 +173,8 @@ network-doctor/
 ├── start.sh                 # 一键编译原生扫描器并启动本地服务
 ├── server.py                # 零依赖多线程 HTTP / SSE 实时采集服务
 ├── diagnostics.py           # 路由器 OUI 识别、DNS 测速、本机体检、健康分与域名探测
+├── claude_diag.py           # Claude Code 10 域名探测、IP 纯净度、Clash 规则审计与 AI TODO 生成
+├── gemini_diag.py           # Gemini / Antigravity 12 域名探测、Google 内部 GeoIP 与防直连泄露审计
 ├── storage.py               # SQLite 24h 历史/事件/域名持久化存储
 ├── scanner/
 │   └── wifi_scanner.swift   # macOS 原生 CoreWLAN 扫描器源码
@@ -161,7 +182,11 @@ network-doctor/
 │   ├── index.html           # 实时诊断与 24h 监控主界面
 │   ├── styles.css           # 深色模式样式
 │   ├── app.js               # 动态 SVG 频谱图、Ping 曲线、24h 趋势与交互逻辑
-│   └── research.html        # 同类 Wi-Fi 诊断工具深度调研报告
+│   ├── claude.html          # Claude Code 专项网络与防风控诊断页 (/claude)
+│   ├── gemini.html          # Gemini / Antigravity 专项诊断页 (/gemini)
+│   └── research.html        # 同类 Wi-Fi 诊断工具深度调研报告 (/research)
+├── docs/
+│   └── screenshots/         # README 脱敏演示截图
 └── data/                    # 运行时自动生成（已在 .gitignore 中忽略）
     ├── history.db           # 24h SQLite 归档与毛刺事件日志
     ├── domains.json         # 自定义 24h 监控域名列表
@@ -181,6 +206,10 @@ network-doctor/
 | `POST /api/domains` | 新增自定义监控域名 `{"name": "...", "url": "...", "mode": "auto\|direct"}` |
 | `POST /api/domains/delete` | 删除指定监控域名 `{"id": "..."}` |
 | `POST /api/domains/probe` | 立即触发全量或单个域名探测 |
+| `GET /api/claude/diag` | 执行 Claude Code 全量 10 域名、IP 纯净度与 Clash 规则诊断（支持 `?force=1`） |
+| `POST /api/claude/fix-env` | 安全写入/撤销 `~/.zshrc` 中的 Claude Code 网络优化环境变量（带自动备份） |
+| `GET /api/gemini/diag` | 执行 Gemini / Antigravity 全量 12 域名、Google 内部 GeoIP 与防直连泄露诊断 |
+| `POST /api/gemini/fix-env` | 安全写入/撤销 `~/.zshrc` 中的 Gemini / Antigravity 代理与 IPv4 优先配置 |
 | `POST /api/scan` | 手动触发一次周边 2.4G/5G 频谱扫描 |
 | `POST /api/audit` | 重新执行路由器 OUI 识别与 Mac 本机体检 |
 | `POST /api/snapshot` | 保存当前状态为 `baseline`（优化前）或 `after`（优化后）快照 |
