@@ -333,14 +333,30 @@ html, body {
 .plain-card {
   background: var(--bg-surface-2);
   border: 1px solid var(--border);
-  border-left: 3px solid var(--green);
-  border-radius: 9px;
-  padding: 9px 12px;
+  border-radius: 10px;
+  padding: 10px 13px;
 }
-.plain-card.warn { border-left-color: var(--amber); }
-.plain-card.bad { border-left-color: var(--red); }
-.plain-card-title { font-size: 12.8px; font-weight: 700; color: var(--text-main); margin-bottom: 2px; }
-.plain-card-desc { font-size: 12px; color: var(--text-dim); line-height: 1.48; }
+.plain-card-title {
+  font-size: 12.8px;
+  font-weight: 600;
+  color: var(--text-main);
+  margin-bottom: 3px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.st-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+  display: inline-block;
+}
+.st-dot.warn { background: var(--amber); }
+.st-dot.bad { background: var(--red); }
+.st-dot.info { background: var(--blue); }
+.plain-card-desc { font-size: 12px; color: var(--text-dim); line-height: 1.5; padding-left: 13.5px; }
 
 /* 3-Segment Blame Pipeline */
 .pipeline-track {
@@ -354,16 +370,13 @@ html, body {
 .seg-card {
   background: var(--bg-surface-2);
   border: 1px solid var(--border);
-  border-top: 3px solid var(--green);
   border-radius: 10px;
   padding: 13px 14px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.seg-card.warn { border-top-color: var(--amber); }
-.seg-card.bad { border-top-color: var(--red); background: rgba(255, 107, 107, 0.06); }
-.seg-card.info { border-top-color: var(--blue); }
+.seg-card.bad { border-color: rgba(255, 107, 107, 0.32); background: rgba(255, 107, 107, 0.05); }
 
 .seg-route {
   font-size: 11.5px;
@@ -484,6 +497,7 @@ html, body {
   font-size: 10.5px;
   padding: 2px 7px;
   border-radius: 999px;
+  white-space: nowrap;
 }
 .audit-badge.ok { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
 .audit-badge.warn { background: rgba(251, 191, 36, 0.14); color: #fcd34d; }
@@ -604,6 +618,7 @@ html, body {
   color: #b4b9c6;
   padding: 2px 7px;
   border-radius: 6px;
+  white-space: nowrap;
 }
 .chip-24.good { border-color: rgba(52, 211, 153, 0.4); color: #6ee7b7; background: rgba(52, 211, 153, 0.08); }
 
@@ -673,6 +688,7 @@ html, body {
   color: #e4e4e7;
   padding: 3px 8px;
   border-radius: 6px;
+  white-space: nowrap;
 }
 .val-badge.good { background: rgba(77, 163, 255, 0.12); border-color: rgba(77, 163, 255, 0.34); color: #7cc0ff; }
 .val-badge.warn { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.36); color: #fca5a5; }
@@ -845,23 +861,27 @@ html, body {
 .event-item {
   background: var(--bg-surface-2);
   border: 1px solid var(--border);
-  border-left: 3px solid var(--blue);
-  border-radius: 8px;
-  padding: 8px 11px;
+  border-radius: 9px;
+  padding: 9px 12px;
 }
-.event-item.warn { border-left-color: var(--amber); }
-.event-item.bad { border-left-color: var(--red); }
+.event-item.bad { border-color: rgba(255, 107, 107, 0.3); }
 
 .event-top {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
   font-size: 12.2px;
   font-weight: 600;
-  margin-bottom: 2px;
+  margin-bottom: 3px;
 }
-.event-time { font-family: var(--mono); font-size: 11px; color: var(--text-muted); font-weight: 400; }
-.event-detail { font-size: 11.5px; color: var(--text-dim); }
+.event-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.event-time { font-family: var(--mono); font-size: 11px; color: var(--text-muted); font-weight: 400; white-space: nowrap; }
+.event-detail { font-size: 11.5px; color: var(--text-dim); padding-left: 13.5px; }
 
 .muted-empty {
   text-align: center;

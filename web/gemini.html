@@ -187,6 +187,7 @@
     color: #a7f3d0;
   }
   .leak-chip {
+    display: inline-block;
     font-family: var(--mono);
     font-size: 11px;
     background: rgba(0, 0, 0, 0.35);
@@ -194,21 +195,53 @@
     color: #fef08a;
     padding: 2px 7px;
     border-radius: 5px;
+    white-space: nowrap;
   }
 
   .table-wrap { overflow-x: auto; }
   table.dom-tbl { width: 100%; border-collapse: collapse; font-size: 12.8px; min-width: 780px; }
-  .dom-tbl th { text-align: left; padding: 10px 12px; color: var(--dim); background: var(--surface-2); border-bottom: 1px solid var(--border); font-weight: 600; }
+  .dom-tbl th { text-align: left; padding: 10px 12px; color: var(--dim); background: var(--surface-2); border-bottom: 1px solid var(--border); font-weight: 600; white-space: nowrap; }
   .dom-tbl td { padding: 10px 12px; border-bottom: 1px solid #20232e; vertical-align: middle; }
+  .dom-tbl td:nth-child(1),
+  .dom-tbl td:nth-child(2),
+  .dom-tbl td:nth-child(3),
+  .dom-tbl td:nth-child(4) { white-space: nowrap; }
   .dom-tbl tr:last-child td { border-bottom: none; }
-  .group-pill { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: var(--surface-3); color: #d4d4d8; white-space: nowrap; }
+  .group-pill { display: inline-flex; align-items: center; font-size: 11px; padding: 2px 8px; border-radius: 6px; background: var(--surface-3); color: #d4d4d8; white-space: nowrap; }
   .group-pill.ag { background: rgba(77,163,255,0.16); color: #93c5fd; }
   .group-pill.gem { background: rgba(167,139,250,0.16); color: #c4b5fd; }
   .mono { font-family: var(--mono); }
-  .st-pill { display: inline-block; font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
-  .st-pill.ok { background: rgba(52,211,153,0.14); color: #6ee7b7; }
-  .st-pill.warn { background: rgba(251,191,36,0.15); color: #fcd34d; }
-  .st-pill.bad { background: rgba(255,107,107,0.15); color: #fca5a5; }
+  .st-dot {
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 50%;
+    background: var(--green);
+    flex-shrink: 0;
+    display: inline-block;
+  }
+  .st-dot.warn { background: var(--amber); }
+  .st-dot.bad { background: var(--red); }
+  .st-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .st-pill.ok { background: rgba(52,211,153,0.12); color: #6ee7b7; border: 1px solid rgba(52,211,153,0.22); }
+  .st-pill.warn { background: rgba(251,191,36,0.12); color: #fcd34d; border: 1px solid rgba(251,191,36,0.24); }
+  .st-pill.bad { background: rgba(255,107,107,0.12); color: #fca5a5; border: 1px solid rgba(255,107,107,0.24); }
+  .ico {
+    width: 13.5px;
+    height: 13.5px;
+    flex-shrink: 0;
+    display: inline-block;
+    vertical-align: -2px;
+  }
 
   .filter-pills { display: inline-flex; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 2px; }
   .fp { border: none; background: transparent; color: var(--dim); font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer; }
@@ -218,12 +251,12 @@
   .diag-card {
     background: var(--surface-2);
     border: 1px solid var(--border);
-    border-left: 3.5px solid var(--green);
     border-radius: 12px;
     padding: 16px 18px;
+    transition: border-color 0.15s ease;
   }
-  .diag-card.warn { border-left-color: var(--amber); }
-  .diag-card.bad { border-left-color: var(--red); }
+  .diag-card:hover { border-color: var(--border-strong); }
+  .diag-card.bad { border-color: rgba(255, 107, 107, 0.3); }
 
   .dc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
   .dc-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -285,7 +318,10 @@
           </div>
         </div>
         <div class="hero-right">
-          <button id="btnCopyMasterHero" class="btn gem" style="padding:9px 16px;font-size:13px;">🤖 一键复制全部待修复项 TODO 给 AI</button>
+          <button id="btnCopyMasterHero" class="btn gem" style="padding:8px 14px;font-size:12.5px;">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>复制全部待修复 TODO</span>
+          </button>
           <span style="font-family:var(--mono);font-size:11.5px;color:var(--muted);" id="checkedTime">探测时间：--</span>
         </div>
       </section>
@@ -365,6 +401,11 @@
   let currentDiag = null;
   let filterMode = "all";
   let toastTimer = null;
+
+  const ICO_COPY = `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+  const ICO_TERM = `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`;
+  const ICO_ALERT = `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
+  const ICO_WRENCH = `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`;
 
   function showToast(msg) {
     const el = $("toast");
@@ -454,11 +495,11 @@
     if (d.clash?.detected && leakCnt > 0) {
       $("leakBanner").innerHTML = `
         <div class="leak-strip">
-          <span>⚠️ 检测到 Clash 规则将以下 Google 域名放入了「全球直连」，可能导致 Google 感知到国内 IP 泄露：</span>
+          <span style="display:inline-flex;align-items:center;gap:6px;">${ICO_ALERT}<span>检测到 Clash 规则将以下 Google 域名放入了「全球直连」，可能导致 Google 感知到国内 IP 泄露：</span></span>
           ${d.clash.directLeaks.map((x) => `<span class="leak-chip">${esc(x.domain)}</span>`).join("")}
         </div>`;
     } else {
-      $("leakBanner").innerHTML = `<div class="leak-strip ok">✓ 未检测到 mtalk / dl.google / googleapis.cn 等常见 Google 接口直连泄露。</div>`;
+      $("leakBanner").innerHTML = `<div class="leak-strip ok"><span class="st-dot"></span><span>未检测到 mtalk / dl.google / googleapis.cn 等常见 Google 接口直连泄露。</span></div>`;
     }
 
     // 2. Domains table
@@ -467,16 +508,16 @@
     $("domTableBody").innerHTML = d.domains
       .map((dom) => {
         const gCls = dom.group === "Antigravity 核心" ? "ag" : dom.group === "Gemini / AI Studio" ? "gem" : "";
-        let stCls = "ok", stTxt = `✓ HTTP ${dom.statusCode}`;
-        if (dom.geoBlocked) { stCls = "bad"; stTxt = "✕ 地区不支持"; }
-        else if (dom.googleSorry) { stCls = "warn"; stTxt = "⚠ Google 风控页"; }
-        else if (!dom.ok) { stCls = "bad"; stTxt = "✕ 不可达"; }
+        let stCls = "ok", stTxt = `HTTP ${dom.statusCode}`;
+        if (dom.geoBlocked) { stCls = "bad"; stTxt = "地区不支持"; }
+        else if (dom.googleSorry) { stCls = "warn"; stTxt = "Google 风控页"; }
+        else if (!dom.ok) { stCls = "bad"; stTxt = "不可达"; }
         const latColor = !dom.ok ? "#fca5a5" : dom.latencyMs >= 1000 ? "#fcd34d" : "#6ee7b7";
         return `
           <tr>
             <td><span class="group-pill ${gCls}">${esc(dom.group)}</span></td>
             <td class="mono" style="color:#e5e7eb;font-weight:600;">${esc(dom.domain)}</td>
-            <td><span class="st-pill ${stCls}">${esc(stTxt)}</span></td>
+            <td><span class="st-pill ${stCls}"><span class="st-dot ${stCls}"></span>${esc(stTxt)}</span></td>
             <td class="mono" style="color:${latColor};font-weight:600;">${dom.latencyMs} ms</td>
             <td style="color:var(--dim);font-size:12px;">${esc(dom.role)}${dom.error ? ` <span style="color:#fca5a5;">(${esc(dom.error)})</span>` : ""}</td>
           </tr>`;
@@ -497,18 +538,18 @@
 
     $("diagList").innerHTML = list
       .map((it) => {
-        const stLbl = it.status === "bad" ? "高风险 · 建议立即处理" : it.status === "warn" ? "可优化 · 中风险" : "✓ 已通过";
+        const stLbl = it.status === "bad" ? "高风险 · 建议处理" : it.status === "warn" ? "可优化 · 中风险" : "已通过";
         const stepsHtml = (it.manualSteps || [])
           .filter((s) => s !== it.codeBlock)
           .map((s) => `<li>${esc(s)}</li>`)
           .join("");
         const codeHtml = it.codeBlock
           ? `<pre class="code-box">${esc(it.codeBlock)}</pre>
-             <div class="auto-row"><button class="btn" data-copy-code="${esc(it.id)}">复制配置代码</button></div>`
+             <div class="auto-row"><button class="btn" data-copy-code="${esc(it.id)}">${ICO_COPY}<span>复制配置代码</span></button></div>`
           : "";
         const autoHtml = it.autoFix
           ? `<div class="auto-row">
-               <button class="btn green" data-autofix="${esc(it.autoFix.endpoint)}" data-mode="apply">⚡ ${esc(it.autoFix.label)}</button>
+               <button class="btn green" data-autofix="${esc(it.autoFix.endpoint)}" data-mode="apply">${ICO_WRENCH}<span>${esc(it.autoFix.label)}</span></button>
                ${it.autoFix.applied ? `<button class="btn" data-autofix="${esc(it.autoFix.endpoint)}" data-mode="revert">${esc(it.autoFix.revertLabel || "撤销")}</button>` : ""}
              </div>`
           : "";
@@ -517,10 +558,11 @@
           <div class="diag-card ${esc(it.status)}">
             <div class="dc-head">
               <div class="dc-title">
+                <span class="st-dot ${esc(it.status)}"></span>
                 <span>${esc(it.title)}</span>
                 <span class="st-pill ${esc(it.status)}">${stLbl}</span>
               </div>
-              <button class="btn gem" data-copy-todo="${esc(it.id)}">🤖 复制此项 TODO 给 AI</button>
+              <button class="btn" data-copy-todo="${esc(it.id)}">${ICO_COPY}<span>复制 AI TODO</span></button>
             </div>
             <div class="dc-ev">实测现状：${esc(it.evidence)}</div>
             <div class="dc-why">${esc(it.why)}</div>
@@ -533,8 +575,8 @@
               </div>
               <div class="fix-box">
                 <div class="fix-box-head">
-                  <span>🤖 可直接发给 AI 执行的 TODO Prompt</span>
-                  <button class="btn" style="padding:3px 8px;font-size:11px;" data-copy-todo="${esc(it.id)}">复制</button>
+                  <span style="display:inline-flex;align-items:center;gap:6px;">${ICO_TERM}<span>AI 执行 Prompt</span></span>
+                  <button class="btn" style="padding:3px 8px;font-size:11px;" data-copy-todo="${esc(it.id)}">${ICO_COPY}<span>复制</span></button>
                 </div>
                 <pre class="todo-preview">${esc(it.aiTodo)}</pre>
               </div>

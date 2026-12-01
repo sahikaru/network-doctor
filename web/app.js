@@ -85,7 +85,7 @@
       .map(
         (c) => `
       <div class="plain-card ${esc(c.level)}">
-        <div class="plain-card-title">${esc(c.title)}</div>
+        <div class="plain-card-title"><span class="st-dot ${esc(c.level)}"></span><span>${esc(c.title)}</span></div>
         <div class="plain-card-desc">${esc(c.desc)}</div>
       </div>`
       )
@@ -613,7 +613,7 @@
           (ev) => `
         <div class="event-item ${esc(ev.severity)}">
           <div class="event-top">
-            <span>${esc(ev.title)}</span>
+            <span class="event-title-wrap"><span class="st-dot ${esc(ev.severity)}"></span><span>${esc(ev.title)}</span></span>
             <span class="event-time">${esc(ev.dateStr || ev.timeStr)}</span>
           </div>
           <div class="event-detail">${esc(ev.detail)}</div>

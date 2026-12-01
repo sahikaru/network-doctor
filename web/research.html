@@ -407,12 +407,11 @@
     font-size: 12px;
   }
   .pc-box {
-    background: rgba(255,255,255,0.02);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 8px 10px;
+    padding: 9px 11px;
   }
-  .pc-box.pro { border-left: 2px solid var(--green); }
-  .pc-box.con { border-left: 2px solid var(--red); }
   .pc-title { font-weight: 700; font-size: 11.5px; margin-bottom: 4px; }
   .pc-box.pro .pc-title { color: var(--green); }
   .pc-box.con .pc-title { color: #fca5a5; }
@@ -1395,25 +1394,25 @@
         <span class="pain-icon">卡壳 #1</span>
         <h3>满屏“化验单”，看不懂好坏</h3>
         <p>写着 <code>-73 dBm</code>、<code>SNR 29 dB</code>、<code>MCS 5</code>、<code>160MHz DFS</code>，普通人根本不知道这是“健康”还是“病危”。</p>
-        <div class="pain-fix">💡 解法：像 <strong>Orb</strong> 一样给一个 0–100 总分 + 红黄绿人话标签（例：“2.4G 拥堵严重，网速被锁死 1/10”）。</div>
+        <div class="pain-fix"><strong>解法：</strong>像 <strong>Orb</strong> 一样给一个 0–100 总分 + 红黄绿人话标签（例：“2.4G 拥堵严重，网速被锁死 1/10”）。</div>
       </div>
       <div class="pain-card">
         <span class="pain-icon">卡壳 #2</span>
         <h3>不知道卡顿到底是谁的锅</h3>
         <p>网页转圈、游戏 460 时，分不清是“Mac 离路由器太远 / 信道撞车”，还是“光猫/宽带抽风”，抑或是“代理节点炸了”。</p>
-        <div class="pain-fix">💡 解法：把 <strong>PingPlotter</strong> 简化成 3 格灯（本机→路由器→国内宽带→海外/代理），哪段亮红就修哪段。</div>
+        <div class="pain-fix"><strong>解法：</strong>把 <strong>PingPlotter</strong> 简化成 3 格灯（本机→路由器→国内宽带→海外/代理），哪段亮红就修哪段。</div>
       </div>
       <div class="pain-card">
         <span class="pain-icon">卡壳 #3</span>
         <h3>知道信道拥挤，但不敢进路由器改</h3>
         <p>知道要改 149 信道、80MHz，但不知道自己家路由器后台地址是多少、菜单叫什么名字、改完会不会把家里网弄断。</p>
-        <div class="pain-fix">💡 解法：自动识别网关 MAC 厂商（华为/小米/TP-Link/华硕），直接弹出对应品牌“3 步图文改配向导”。</div>
+        <div class="pain-fix"><strong>解法：</strong>自动识别网关 MAC 厂商（华为/小米/TP-Link/华硕），直接弹出对应品牌“3 步图文改配向导”。</div>
       </div>
       <div class="pain-card">
         <span class="pain-icon">卡壳 #4</span>
         <h3>改完全靠玄学体感，没有验收</h3>
         <p>改完路由器设置，测速好像差不多，但不知道抖动有没有降、毛刺有没有消失，也没有对比战报可以留存。</p>
-        <div class="pain-fix">💡 解法：强化我们已有的<strong>改前后 30 包同口径对比</strong>，加一键导出 2× 高清 PNG 战报图。</div>
+        <div class="pain-fix"><strong>解法：</strong>强化我们已有的<strong>改前后 30 包同口径对比</strong>，加一键导出 2× 高清 PNG 战报图。</div>
       </div>
     </div>
   </section>
@@ -1476,7 +1475,7 @@
             <div class="feat-title">一键导出高清 PNG 战报图</div>
             <div class="feat-check">✓</div>
           </div>
-          <div class="feat-desc">在网页顶部加「📸 导出图片」按钮，直接把当前的实时诊断卡和前后对比卡导出为 2× Retina 高清 PNG（和我们刚才生成的那两张图一样精致），方便发帖/存档。</div>
+          <div class="feat-desc">在网页顶部加「导出图片」按钮，直接把当前的实时诊断卡和前后对比卡导出为 2× Retina 高清 PNG（和我们刚才生成的那两张图一样精致），方便发帖/存档。</div>
           <div class="feat-meta"><span>刚需分享</span><span>改动量：小</span></div>
         </div>
 
