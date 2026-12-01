@@ -109,6 +109,37 @@
     const bv = $("blameVerdict");
     bv.textContent = bl.verdict || "正在检测链路...";
     bv.className = `blame-verdict ${bl.level || ""}`;
+
+    // Visual latency breakdown proportion bar (balances panel height with real insight)
+    const gwMs = state.pingStats?.avg || 0;
+    const inetMs = state.internetStats?.avg || 0;
+    const wanMs = Math.max(0, inetMs - gwMs);
+    const domLats = (state.domainsSummary || [])
+      .filter((d) => d.latest && d.latest.ok && d.latest.latencyMs != null)
+      .map((d) => d.latest.latencyMs);
+    const ovMs = domLats.length ? domLats.reduce((a, b) => a + b, 0) / domLats.length : 0;
+    const sumMs = Math.max(1, gwMs + wanMs + ovMs);
+    const pWifi = Math.max(3, Math.round((gwMs / sumMs) * 100));
+    const pWan = Math.max(3, Math.round((wanMs / sumMs) * 100));
+    const pOv = Math.max(3, 100 - pWifi - pWan);
+    const ratioEl = $("blameRatioBox");
+    if (ratioEl) {
+      ratioEl.innerHTML = `
+        <div class="ratio-head">
+          <span>各段耗时占比参考（本地 → 宽带 → 跨境冷连接）</span>
+          <span style="font-family:var(--mono);color:var(--text-muted);">Wi-Fi ${gwMs.toFixed(1)}ms / 国内 +${wanMs.toFixed(1)}ms</span>
+        </div>
+        <div class="ratio-bar">
+          <div class="ratio-seg" style="width:${pWifi}%;background:#34d399;"></div>
+          <div class="ratio-seg" style="width:${pWan}%;background:#4da3ff;"></div>
+          <div class="ratio-seg" style="width:${pOv}%;background:#a78bfa;"></div>
+        </div>
+        <div class="ratio-legend">
+          <span>● 室内 Wi-Fi ${((gwMs / sumMs) * 100).toFixed(1)}%</span>
+          <span>● 国内宽带 ${((wanMs / sumMs) * 100).toFixed(1)}%</span>
+          <span>● 海外/代理 ${((ovMs / sumMs) * 100).toFixed(1)}%</span>
+        </div>`;
+    }
   }
 
   function renderWizardAndAudit(state) {
@@ -834,9 +865,9 @@
   }
 
   // ==================== 6. CONTROLS & SSE ====================
-  document.querySelectorAll(".toolbar .tab-btn").forEach((btn) => {
+  document.querySelectorAll(".subbar .view-tabs .tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".toolbar .tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".subbar .view-tabs .tab-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       const v = btn.dataset.view;
       $("sectionHealth").classList.toggle("hidden", v !== "all" && v !== "health");
@@ -934,7 +965,7 @@
   const onceMode = params.get("once") === "1";
   const initView = params.get("view");
   if (initView) {
-    const tBtn = document.querySelector(`.toolbar .tab-btn[data-view="${initView}"]`);
+    const tBtn = document.querySelector(`.subbar .view-tabs .tab-btn[data-view="${initView}"]`);
     if (tBtn) tBtn.click();
   }
   fetch("/api/state").then((r) => r.json()).then(renderState).catch(() => {});

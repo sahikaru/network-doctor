@@ -267,22 +267,26 @@ def run_mac_audit(interface_name="en1", current_ssid=""):
     except Exception:
         pass
 
-    # Detect 2.4G SSID ranked above matching 5G SSID ONLY if no 5G sibling is already ranked higher
+    # Detect 2.4G SSID ranked above matching 5G SSID ONLY within top 5 or matching current SSID family
     order_issue = None
-    top15 = preferred[:15]
-    for i, name in enumerate(top15):
+    top5 = preferred[:5]
+    cur_base = re.sub(r"([-_ ]?5g|[-_ ]5)$", "", (current_ssid or "").strip(), flags=re.I).lower()
+    scan_list = preferred[:8]
+    for i, name in enumerate(scan_list):
         low_n = name.lower()
         if any(tag in low_n for tag in ("5g", "-5", "_5")):
             continue
-        # Check if a 5G sibling is ALREADY ranked above `name`
+        # Only care if it's in top 5 OR belongs to the currently connected Wi-Fi family
+        if i >= 5 and (not cur_base or not low_n.startswith(cur_base)):
+            continue
         has_higher_5g = any(
-            top15[k].lower().startswith(low_n) and any(tag in top15[k].lower() for tag in ("5g", "-5", "_5"))
+            scan_list[k].lower().startswith(low_n) and any(tag in scan_list[k].lower() for tag in ("5g", "-5", "_5"))
             for k in range(i)
         )
         if has_higher_5g:
             continue
-        for j in range(i + 1, len(top15)):
-            other = top15[j]
+        for j in range(i + 1, len(preferred[:12])):
+            other = preferred[j]
             low_o = other.lower()
             if low_o.startswith(low_n) and any(tag in low_o for tag in ("5g", "-5", "_5")):
                 order_issue = {
@@ -295,6 +299,7 @@ def run_mac_audit(interface_name="en1", current_ssid=""):
                 break
         if order_issue:
             break
+    top15 = top5
 
     # Current system DNS
     sys_dns = []
@@ -628,16 +633,20 @@ def compute_health_and_blame(cur, diag, ping_stats, inet_stats, domains_summary,
     dom_fail_cnt = len(checked_domains) - len(ok_domains)
     if not checked_domains:
         overseas_status = "info"
-        overseas_metric = "探测中..."
+        overseas_metric = "--"
+        overseas_detail = "域名探测中..."
     elif dom_fail_cnt > 0:
         overseas_status = "bad"
-        overseas_metric = f"{len(ok_domains)}/{len(checked_domains)} 正常 · 均 {avg_dom_ms} ms"
+        overseas_metric = f"{round(avg_dom_ms)} ms" if avg_dom_ms > 0 else "异常"
+        overseas_detail = f"{len(ok_domains)}/{len(checked_domains)} 可达 · " + (f"代理 {proxy_info['httpHost']}:{proxy_info['httpPort']}" if proxy_info.get("httpEnabled") else "直连")
     elif avg_dom_ms >= 900:
         overseas_status = "warn"
-        overseas_metric = f"全通 · 偏慢 {avg_dom_ms} ms"
+        overseas_metric = f"{round(avg_dom_ms)} ms"
+        overseas_detail = f"全通 ({len(ok_domains)}/{len(checked_domains)}) · " + (f"代理 {proxy_info['httpHost']}:{proxy_info['httpPort']}" if proxy_info.get("httpEnabled") else "直连")
     else:
         overseas_status = "ok"
-        overseas_metric = f"全通 · 均 {avg_dom_ms} ms"
+        overseas_metric = f"{round(avg_dom_ms)} ms"
+        overseas_detail = f"全通 ({len(ok_domains)}/{len(checked_domains)}) · " + (f"代理 {proxy_info['httpHost']}:{proxy_info['httpPort']}" if proxy_info.get("httpEnabled") else "直连")
 
     # Verdict sentence
     if wifi_status == "bad":
@@ -675,15 +684,15 @@ def compute_health_and_blame(cur, diag, ping_stats, inet_stats, domains_summary,
                 {
                     "id": "wifi",
                     "from": "本机 Mac",
-                    "to": "家庭路由器",
+                    "to": "路由器",
                     "status": wifi_status,
                     "metric": f"{gw_avg:.1f} ms" if ping_stats["count"] else "--",
                     "sub": f"抖动 {gw_std:.2f} ms · {band or '--'} Ch {ch}",
                 },
                 {
                     "id": "wan",
-                    "from": "家庭路由器",
-                    "to": "国内宽带 (223.5.5.5)",
+                    "from": "路由器",
+                    "to": "国内宽带",
                     "status": wan_status,
                     "metric": f"+{wan_delta:.1f} ms" if inet_avg > 0 else "--",
                     "sub": f"端到端 {inet_avg:.1f} ms · 丢包 {inet_loss}%",
@@ -691,10 +700,10 @@ def compute_health_and_blame(cur, diag, ping_stats, inet_stats, domains_summary,
                 {
                     "id": "overseas",
                     "from": "国内宽带",
-                    "to": "海外 / AI 服务",
+                    "to": "海外 / AI",
                     "status": overseas_status,
                     "metric": overseas_metric,
-                    "sub": f"代理 {proxy_info['httpHost']}:{proxy_info['httpPort']}" if proxy_info.get("httpEnabled") else ("TUN 接管" if proxy_info.get("tunActive") else "直连探测"),
+                    "sub": overseas_detail,
                 },
             ],
         },

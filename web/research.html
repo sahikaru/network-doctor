@@ -44,15 +44,37 @@
     border-bottom: 1px solid var(--border);
   }
   .nav-inner {
-    max-width: 1140px;
+    max-width: 1120px;
     margin: 0 auto;
-    padding: 12px 24px;
+    padding: 10px 22px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 14px;
     flex-wrap: wrap;
   }
+  .site-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 8px;
+    padding: 2px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .site-link {
+    color: var(--dim);
+    text-decoration: none;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 6px;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .site-link:hover { color: var(--text); }
+  .site-link.active { background: #262936; color: var(--text); font-weight: 600; }
   .nav-brand {
     display: flex;
     align-items: center;
@@ -95,20 +117,18 @@
 
   /* Container */
   .wrap {
-    max-width: 1140px;
+    max-width: 1120px;
     margin: 0 auto;
-    padding: 32px 24px 40px 24px;
+    padding: 28px 22px 40px 22px;
   }
 
   /* Hero */
   .hero {
-    background: radial-gradient(1100px 360px at 10% -20%, rgba(77,163,255,0.14), transparent 60%),
-                radial-gradient(800px 320px at 90% -10%, rgba(52,211,153,0.09), transparent 60%),
-                var(--surface);
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 18px;
-    padding: 32px 34px;
-    margin-bottom: 28px;
+    border-radius: 14px;
+    padding: 26px 28px;
+    margin-bottom: 24px;
   }
   .hero-eyebrow {
     font-family: var(--mono);
@@ -633,15 +653,19 @@
   <div class="nav-inner">
     <div class="nav-brand">
       <span>Network Doctor</span>
-      <span class="badge-tag">竞品深度调研报告 · 2026</span>
+      <div class="site-nav" aria-label="主导航">
+        <a href="/" class="site-link">主面板</a>
+        <a href="/claude" class="site-link">Claude 诊断</a>
+        <a href="/gemini" class="site-link">Gemini / AGY</a>
+        <a href="/research" class="site-link active">竞品调研</a>
+      </div>
     </div>
     <div class="nav-links">
       <a href="#quadrant">市场格局</a>
-      <a href="#tools">8 款工具界面拆解</a>
-      <a href="#matrix">能力对比表</a>
-      <a href="#beginner">小白卡壳分析</a>
-      <a href="#roadmap">功能演进规划</a>
-      <a href="/" class="nav-cta">← 返回实时诊断面板</a>
+      <a href="#tools">8 款工具拆解</a>
+      <a href="#matrix">能力矩阵</a>
+      <a href="#beginner">小白卡壳</a>
+      <a href="#roadmap">功能规划</a>
     </div>
   </div>
 </nav>
@@ -719,9 +743,9 @@
           <text x="98" y="114" text-anchor="middle" fill="#8b8f99" font-size="9.5">逐跳抓抖动强，术语硬核</text>
 
           <!-- WiFi Explorer -->
-          <circle cx="218" cy="126" r="6.5" fill="#fbbf24"/>
-          <text x="218" y="114" text-anchor="middle" fill="#e5e7eb" font-size="11" font-weight="600">WiFi Explorer</text>
-          <text x="218" y="143" text-anchor="middle" fill="#8b8f99" font-size="9.5">macOS 频谱标杆，不测延迟</text>
+          <circle cx="196" cy="126" r="6.5" fill="#fbbf24"/>
+          <text x="196" y="114" text-anchor="middle" fill="#e5e7eb" font-size="11" font-weight="600">WiFi Explorer</text>
+          <text x="196" y="143" text-anchor="middle" fill="#8b8f99" font-size="9.5">macOS 频谱标杆，不测延迟</text>
 
           <!-- LanFi -->
           <circle cx="188" cy="58" r="5.5" fill="#a78bfa"/>
@@ -753,10 +777,10 @@
           <text x="478" y="220" text-anchor="middle" fill="#8b8f99" font-size="9.5">0–100 评分，不懂 Wi-Fi 信道</text>
 
           <!-- Network Doctor now -> future -->
-          <circle cx="348" cy="120" r="6.5" fill="#4da3ff" stroke="#fff" stroke-width="1.5"/>
-          <text x="348" y="140" text-anchor="middle" fill="#93c5fd" font-size="11" font-weight="700">network-doctor (现阶段)</text>
+          <circle cx="364" cy="118" r="6.5" fill="#4da3ff" stroke="#fff" stroke-width="1.5"/>
+          <text x="364" y="138" text-anchor="middle" fill="#93c5fd" font-size="11" font-weight="700">network-doctor (现阶段)</text>
 
-          <path d="M 358 115 Q 418 96 462 78" fill="none" stroke="#34d399" stroke-width="2" stroke-dasharray="4,3"/>
+          <path d="M 374 113 Q 426 95 466 78" fill="none" stroke="#34d399" stroke-width="2" stroke-dasharray="4,3"/>
           <circle cx="470" cy="75" r="8" fill="#34d399" stroke="#fff" stroke-width="2"/>
           <text x="470" y="100" text-anchor="middle" fill="#6ee7b7" font-size="11.5" font-weight="800">演进目标态 ★</text>
         </svg>

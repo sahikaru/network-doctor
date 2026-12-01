@@ -12,10 +12,20 @@
       <div class="brand-wrap">
         <span id="liveDot" class="live-dot"></span>
         <span class="brand-title">Network Doctor</span>
+        <nav class="site-nav" aria-label="主导航">
+          <a href="/" class="site-link active">主面板</a>
+          <a href="/claude" class="site-link">Claude 诊断</a>
+          <a href="/gemini" class="site-link">Gemini / AGY</a>
+          <a href="/research" class="site-link">竞品调研</a>
+        </nav>
+      </div>
+      <div class="status-cluster">
         <span id="statusBadge" class="meta-pill">连接中...</span>
         <span id="awdlBadge" class="meta-pill muted">AWDL 检测中</span>
       </div>
-      <div class="toolbar">
+    </div>
+    <div class="subbar">
+      <div class="subbar-inner">
         <div class="view-tabs" role="tablist">
           <button class="tab-btn active" data-view="all">全部总览</button>
           <button class="tab-btn" data-view="health">体检与向导</button>
@@ -23,13 +33,12 @@
           <button class="tab-btn" data-view="diag">频谱与延迟</button>
           <button class="tab-btn" data-view="compare">前后对比</button>
         </div>
-        <button id="btnScan" class="act-btn">扫描频谱</button>
-        <button id="btnPause" class="act-btn">暂停 Ping</button>
-        <button id="btnSaveBaseline" class="act-btn primary">存为基准</button>
-        <button id="btnBurstAfter" class="act-btn accent">30包复测</button>
-        <a href="/claude" class="act-btn" style="text-decoration:none;border-color:rgba(204,120,92,0.55);color:#f4b096;background:rgba(204,120,92,0.12);">Claude 诊断</a>
-        <a href="/gemini" class="act-btn" style="text-decoration:none;border-color:rgba(139,156,255,0.55);color:#c4d7ff;background:linear-gradient(90deg,rgba(77,163,255,0.14),rgba(167,139,250,0.14));">Gemini/AGY</a>
-        <a href="/research" class="act-btn" style="text-decoration:none;">竞品调研</a>
+        <div class="toolbar">
+          <button id="btnScan" class="act-btn">扫描频谱</button>
+          <button id="btnPause" class="act-btn">暂停 Ping</button>
+          <button id="btnSaveBaseline" class="act-btn">存为基准</button>
+          <button id="btnBurstAfter" class="act-btn primary">30 包复测</button>
+        </div>
       </div>
     </div>
   </header>
@@ -75,11 +84,12 @@
           <div class="panel-head-row" style="margin-bottom:10px;">
             <div>
               <div class="panel-title">三段式「卡顿定责」链路图</div>
-              <div class="panel-sub" style="margin-bottom:0;">一眼区分卡顿来自：室内 Wi-Fi、运营商宽带、还是代理 / 海外节点</div>
+              <div class="panel-sub" style="margin-bottom:0;">区分卡顿来源：室内 Wi-Fi、运营商宽带、还是代理 / 海外节点</div>
             </div>
             <span class="meta-pill muted" id="blameModeTag">实时定责</span>
           </div>
           <div class="pipeline-track" id="blamePipeline"></div>
+          <div class="blame-ratio-box" id="blameRatioBox"></div>
           <div class="blame-verdict" id="blameVerdict">正在采集各链路延迟...</div>
         </div>
       </div>

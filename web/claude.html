@@ -133,14 +133,35 @@
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   }
 
+  .site-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 8px;
+    padding: 2px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .site-link {
+    color: var(--dim);
+    text-decoration: none;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 6px;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .site-link:hover { color: var(--text); }
+  .site-link.active { background: #262936; color: var(--text); font-weight: 600; }
+
   /* Hero */
   .hero {
-    background: radial-gradient(900px 300px at 8% -15%, rgba(218,136,104,0.16), transparent 60%),
-                radial-gradient(700px 260px at 92% 0%, rgba(77,163,255,0.10), transparent 60%),
-                var(--surface);
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 22px 24px;
+    border-radius: 14px;
+    padding: 20px 22px;
     margin-bottom: 18px;
     display: flex;
     align-items: center;
@@ -476,14 +497,16 @@
     <div class="topbar-inner">
       <div class="brand">
         <span>Network Doctor</span>
-        <span class="claude-badge">Claude Code 专项诊断</span>
+        <nav class="site-nav" aria-label="主导航">
+          <a href="/" class="site-link">主面板</a>
+          <a href="/claude" class="site-link active">Claude 诊断</a>
+          <a href="/gemini" class="site-link">Gemini / AGY</a>
+          <a href="/research" class="site-link">竞品调研</a>
+        </nav>
       </div>
       <div class="actions">
-        <a href="/" class="btn">← 返回主面板</a>
-        <a href="/gemini" class="btn">Gemini / AGY 诊断</a>
-        <a href="https://ip.net.coffee/claude/" target="_blank" rel="noopener" class="btn">ip.net.coffee 交叉检测 ↗</a>
+        <a href="https://ip.net.coffee/claude/" target="_blank" rel="noopener" class="btn">ip.net.coffee 复核 ↗</a>
         <button id="btnRefresh" class="btn blue">重新全量诊断</button>
-        <button id="btnCopyMaster" class="btn claude">复制全部待修复 TODO 给 AI</button>
       </div>
     </div>
   </header>
@@ -652,7 +675,7 @@
       <div class="ip-card">
         <div class="ip-k">当前代理出口 IP &amp; 归属</div>
         <div class="ip-v ${ip.isBlockedRegion ? "high" : ""}">${esc(ip.exitIp || "探测失败")}</div>
-        <div class="ip-s">${esc(ip.country)} ${esc(ip.city)} (${esc(ip.countryCode || "--")}) ${ip.isBlockedRegion ? "· ❌ 受限区" : "· ✓ 合规区"}</div>
+        <div class="ip-s">${esc(ip.country)} ${esc(ip.city)} (${esc(ip.countryCode || "--")}) · ${ip.isBlockedRegion ? "受限区" : "合规区"}</div>
       </div>
       <div class="ip-card">
         <div class="ip-k">IP 类型 &amp; ISP / ASN</div>
@@ -835,7 +858,7 @@
   const copyMaster = () => {
     if (currentDiag?.masterAiTodo) copyText(currentDiag.masterAiTodo, "已复制完整 Claude Code 修复 TODO 清单！");
   };
-  $("btnCopyMaster").addEventListener("click", copyMaster);
+  if ($("btnCopyMaster")) $("btnCopyMaster").addEventListener("click", copyMaster);
   $("btnCopyMasterHero").addEventListener("click", copyMaster);
   $("btnCopyMasterBottom").addEventListener("click", copyMaster);
 

@@ -115,13 +115,34 @@
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   }
 
-  .hero {
-    background: radial-gradient(900px 300px at 10% -20%, rgba(77,163,255,0.18), transparent 60%),
-                radial-gradient(700px 260px at 90% -10%, rgba(167,139,250,0.16), transparent 60%),
-                var(--surface);
+  .site-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 8px;
+    padding: 2px;
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 22px 24px;
+    border-radius: 8px;
+  }
+  .site-link {
+    color: var(--dim);
+    text-decoration: none;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 6px;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .site-link:hover { color: var(--text); }
+  .site-link.active { background: #262936; color: var(--text); font-weight: 600; }
+
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px 22px;
     margin-bottom: 18px;
     display: flex;
     align-items: center;
@@ -291,14 +312,16 @@
     <div class="topbar-inner">
       <div class="brand">
         <span>Network Doctor</span>
-        <span class="gem-badge">Gemini / Antigravity 专项诊断</span>
+        <nav class="site-nav" aria-label="主导航">
+          <a href="/" class="site-link">主面板</a>
+          <a href="/claude" class="site-link">Claude 诊断</a>
+          <a href="/gemini" class="site-link active">Gemini / AGY</a>
+          <a href="/research" class="site-link">竞品调研</a>
+        </nav>
       </div>
       <div class="actions">
-        <a href="/" class="btn">← 主面板</a>
-        <a href="/claude" class="btn">Claude 诊断</a>
         <a href="https://policies.google.com/country-association-form" target="_blank" rel="noopener" class="btn">Google 账号改区表 ↗</a>
         <button id="btnRefresh" class="btn blue">重新全量诊断</button>
-        <button id="btnCopyMaster" class="btn gem">复制全部 TODO 给 AI</button>
       </div>
     </div>
   </header>
@@ -472,17 +495,17 @@
     $("geoGrid").innerHTML = `
       <div class="geo-card">
         <div class="geo-k">Google 内部 GeoIP (防送中)</div>
-        <div class="geo-v ${glCls}">${esc(gg.googleGl || "未解析")} ${d.geoSentToCn ? "· ❌ 已送中" : d.geoMismatch ? "· ⚠ 地区漂移" : "· ✓ 正常"}</div>
+        <div class="geo-v ${glCls}">${esc(gg.googleGl || "未解析")} · ${d.geoSentToCn ? "已送中" : d.geoMismatch ? "地区漂移" : "正常"}</div>
         <div class="geo-s">外部 IP 库：${esc(ip.countryCode || "--")} (${esc(ip.exitIp || "--")})<br/>ISP：${esc(ip.isp || "--")}</div>
       </div>
       <div class="geo-card">
         <div class="geo-k">Gemini &amp; AI Studio 资格</div>
-        <div class="geo-v ${gemOk ? "ok" : "bad"}">${gemOk ? "✓ 地区支持" : "✕ 地区受限"}</div>
-        <div class="geo-s">Gemini：${gg.geminiEligible ? "可访问" : "异常"}<br/>AI Studio：${gg.aistudioEligible ? "可访问" : "异常"}</div>
+        <div class="geo-v ${gemOk ? "ok" : "bad"}">${gemOk ? "地区支持" : "地区受限"}</div>
+        <div class="geo-s">Gemini：${gg.googleSorry ? "触发风控页" : gg.geminiEligible ? "可访问" : "异常"}<br/>AI Studio：${gg.aistudioEligible ? "可访问" : "异常"}</div>
       </div>
       <div class="geo-card">
         <div class="geo-k">Clash TUN &amp; 核心出口</div>
-        <div class="geo-v ${tunCls}">${d.clash?.detected ? (d.clash.tunEnabled ? "TUN 已接管 ✓" : "未开 TUN ❌") : "未检测到 Clash"}</div>
+        <div class="geo-v ${tunCls}">${d.clash?.detected ? (d.clash.tunEnabled ? "TUN 已接管" : "未开启 TUN") : "未检测到 Clash"}</div>
         <div class="geo-s">核心落点：${esc(d.clash?.defaultNode || "--")}<br/>UDP 443 QUIC：${d.clash?.hasQuicReject ? "已屏蔽" : "未屏蔽"}</div>
       </div>
       <div class="geo-card">
@@ -653,7 +676,7 @@
   const copyMaster = () => {
     if (currentDiag?.masterAiTodo) copyText(currentDiag.masterAiTodo, "已复制完整 Gemini/Antigravity 修复 TODO 清单！");
   };
-  $("btnCopyMaster").addEventListener("click", copyMaster);
+  if ($("btnCopyMaster")) $("btnCopyMaster").addEventListener("click", copyMaster);
   $("btnCopyMasterHero").addEventListener("click", copyMaster);
   $("btnCopyMasterBottom").addEventListener("click", copyMaster);
 
