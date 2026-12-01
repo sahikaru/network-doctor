@@ -746,7 +746,8 @@ html, body {
   padding: 2px 8px;
   border-radius: 6px;
 }
-.table-wrap { overflow-x: auto; }
+.table-wrap { overflow: visible; }
+@media (max-width: 900px) { .table-wrap { overflow-x: auto; } }
 .cmp-table {
   width: 100%;
   border-collapse: separate;
@@ -949,9 +950,24 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 290px;
-  overflow-y: auto;
-  padding-right: 4px;
+}
+.event-toggle-btn {
+  margin-top: 4px;
+  width: 100%;
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+  color: var(--text-dim);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.event-toggle-btn:hover {
+  border-color: var(--blue);
+  color: var(--text-main);
+  background: rgba(77, 163, 255, 0.06);
 }
 
 .event-item {

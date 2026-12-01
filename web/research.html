@@ -439,7 +439,7 @@
 
   /* Comparison Matrix */
   .matrix-wrap {
-    overflow-x: auto;
+    overflow: hidden;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 14px;
@@ -448,7 +448,10 @@
     width: 100%;
     border-collapse: collapse;
     font-size: 12.5px;
-    min-width: 920px;
+  }
+  @media (max-width: 900px) {
+    .matrix-wrap { overflow-x: auto; }
+    table.matrix { min-width: 860px; }
   }
   .matrix th {
     background: var(--surface-2);

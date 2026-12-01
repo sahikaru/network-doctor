@@ -219,8 +219,12 @@
     white-space: nowrap;
   }
 
-  .table-wrap { overflow-x: auto; }
-  table.dom-tbl { width: 100%; border-collapse: collapse; font-size: 12.8px; min-width: 780px; }
+  .table-wrap { overflow: visible; }
+  table.dom-tbl { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+  @media (max-width: 900px) {
+    .table-wrap { overflow-x: auto; }
+    table.dom-tbl { min-width: 780px; }
+  }
   .dom-tbl th { text-align: left; padding: 10px 12px; color: var(--dim); background: var(--surface-2); border-bottom: 1px solid var(--border); font-weight: 600; white-space: nowrap; }
   .dom-tbl td { padding: 10px 12px; border-bottom: 1px solid #20232e; vertical-align: middle; }
   .dom-tbl td:nth-child(1),
@@ -295,12 +299,29 @@
   pre.code-box {
     margin-top: 8px; background: #0a0b0f; border: 1px solid #262936; border-radius: 7px;
     padding: 8px 10px; font-family: var(--mono); font-size: 11.2px; color: #93c5fd;
-    overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+    white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
   }
   pre.todo-preview {
-    background: #0a0b0f; border: 1px solid rgba(139, 156, 255, 0.3); border-radius: 8px;
-    padding: 9px 11px; font-family: var(--mono); font-size: 11.2px; color: #d7e2f8;
-    white-space: pre-wrap; line-height: 1.5; max-height: 170px; overflow-y: auto;
+    background: #0a0b0f; border: 1px solid rgba(139, 156, 255, 0.28); border-radius: 8px;
+    padding: 10px 12px; font-family: var(--mono); font-size: 11.4px; color: #d7e2f8;
+    white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; line-height: 1.55;
+  }
+  .todo-collapsible { position: relative; }
+  .todo-collapsible.collapsed pre.todo-preview { max-height: 220px; overflow: hidden; }
+  .todo-collapsible.collapsed::after {
+    content: ""; position: absolute; left: 1px; right: 1px; bottom: 1px; height: 56px;
+    border-radius: 0 0 8px 8px;
+    background: linear-gradient(180deg, rgba(10, 11, 15, 0), rgba(10, 11, 15, 0.96));
+    pointer-events: none;
+  }
+  .todo-expand-btn {
+    margin-top: 10px; width: 100%; background: transparent;
+    border: 1px dashed var(--border-strong); color: var(--dim);
+    border-radius: 8px; padding: 7px 10px; font-size: 12px; font-family: inherit;
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  .todo-expand-btn:hover {
+    border-color: var(--gem); color: var(--text); background: rgba(139, 156, 255, 0.08);
   }
   .auto-row { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .master-box { background: #101218; border: 1px solid rgba(139, 156, 255, 0.36); border-radius: 12px; padding: 14px 16px; }
@@ -412,7 +433,10 @@
           <button id="btnCopyMasterBottom" class="btn gem">复制完整 TODO 清单</button>
         </div>
         <div class="master-box">
-          <pre class="todo-preview" style="max-height:260px;" id="masterTodoPre"></pre>
+          <div class="todo-collapsible collapsed" id="masterTodoWrap">
+            <pre class="todo-preview" id="masterTodoPre"></pre>
+          </div>
+          <button type="button" class="todo-expand-btn" id="btnToggleMaster">展开完整 TODO 清单</button>
         </div>
       </section>
     </div>
@@ -548,7 +572,21 @@
       .join("");
 
     renderItems();
-    $("masterTodoPre").textContent = d.masterAiTodo || "";
+    const masterText = d.masterAiTodo || "";
+    $("masterTodoPre").textContent = masterText;
+    const lineCount = masterText ? masterText.split("\n").length : 0;
+    const wrap = $("masterTodoWrap");
+    const tBtn = $("btnToggleMaster");
+    if (wrap && tBtn) {
+      if (lineCount <= 12) {
+        wrap.classList.remove("collapsed");
+        tBtn.style.display = "none";
+      } else {
+        tBtn.style.display = "block";
+        const collapsed = wrap.classList.contains("collapsed");
+        tBtn.textContent = collapsed ? `展开完整 TODO 清单（共 ${lineCount} 行）` : "收起清单预览";
+      }
+    }
   }
 
   function renderItems() {
@@ -599,7 +637,6 @@
               <div class="fix-box">
                 <div class="fix-box-head">
                   <span style="display:inline-flex;align-items:center;gap:6px;">${ICO_TERM}<span>AI 执行 Prompt</span></span>
-                  <button class="btn" style="padding:3px 8px;font-size:11px;" data-copy-todo="${esc(it.id)}">${ICO_COPY}<span>复制</span></button>
                 </div>
                 <pre class="todo-preview">${esc(it.aiTodo)}</pre>
               </div>
@@ -679,6 +716,12 @@
   if ($("btnCopyMaster")) $("btnCopyMaster").addEventListener("click", copyMaster);
   $("btnCopyMasterHero").addEventListener("click", copyMaster);
   $("btnCopyMasterBottom").addEventListener("click", copyMaster);
+  $("btnToggleMaster").addEventListener("click", () => {
+    const wrap = $("masterTodoWrap");
+    const isCollapsed = wrap.classList.toggle("collapsed");
+    const lineCount = ($("masterTodoPre").textContent || "").split("\n").length;
+    $("btnToggleMaster").textContent = isCollapsed ? `展开完整 TODO 清单（共 ${lineCount} 行）` : "收起清单预览";
+  });
 
   loadDiag(false);
 })();

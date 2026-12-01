@@ -6,6 +6,7 @@
   let domainsHoursData = null;
   let selectedHours = 24;
   let selectedDomainId = null;
+  let eventsExpanded = false;
   let toastTimer = null;
 
   function showToast(msg) {
@@ -639,9 +640,19 @@
     if (!evs.length) {
       $("eventList").innerHTML = `<div class="muted-empty">近 ${hist.hours} 小时运行平稳，未记录到 ≥25ms 毛刺、丢包或域名故障。</div>`;
     } else {
-      $("eventList").innerHTML = evs
-        .map(
-          (ev) => `
+      const limit = 4;
+      const shown = eventsExpanded ? evs : evs.slice(0, limit);
+      const hiddenCount = Math.max(0, evs.length - limit);
+      const toggleBtn =
+        hiddenCount > 0
+          ? `<button type="button" class="event-toggle-btn" id="btnToggleEvents">${
+              eventsExpanded ? `收起（仅显示最近 ${limit} 条）` : `展开其余 ${hiddenCount} 条异常记录（共 ${evs.length} 条）`
+            }</button>`
+          : "";
+      $("eventList").innerHTML =
+        shown
+          .map(
+            (ev) => `
         <div class="event-item ${esc(ev.severity)}">
           <div class="event-top">
             <span class="event-title-wrap"><span class="st-dot ${esc(ev.severity)}"></span><span>${esc(ev.title)}</span></span>
@@ -649,8 +660,15 @@
           </div>
           <div class="event-detail">${esc(ev.detail)}</div>
         </div>`
-        )
-        .join("");
+          )
+          .join("") + toggleBtn;
+      const tBtn = $("btnToggleEvents");
+      if (tBtn) {
+        tBtn.addEventListener("click", () => {
+          eventsExpanded = !eventsExpanded;
+          renderHistorySection();
+        });
+      }
     }
   }
 
