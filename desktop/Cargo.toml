@@ -1,0 +1,27 @@
+[package]
+name = "network-doctor"
+version = "0.1.0"
+edition = "2024"
+description = "Pure Rust macOS/Desktop system tray network diagnostics and Wi-Fi monitor built with GPUI Kit"
+
+[dependencies]
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "assets"] }
+tray-icon = { version = "0.21", default-features = false }
+sysinfo = { version = "0.33", default-features = false, features = ["network"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSSet", "NSError"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSRunningApplication", "NSWindow", "NSResponder"] }
+objc2-core-wlan = { version = "0.3", default-features = false, features = ["std", "CWWiFiClient", "CWInterface", "CWChannel", "CWNetwork", "CoreWLANTypes"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

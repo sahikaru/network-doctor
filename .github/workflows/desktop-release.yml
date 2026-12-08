@@ -1,0 +1,347 @@
+name: Desktop Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag (e.g. v0.1.0). Leave empty to update the rolling nightly pre-release."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      artifact_version: ${{ steps.meta.outputs.artifact_version }}
+      bundle_version: ${{ steps.meta.outputs.bundle_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_nightly: ${{ steps.meta.outputs.is_nightly }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release metadata and changelog
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          SHOULD_BUILD="true"
+          if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              if ! git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA" | grep -qE '^(desktop/|scripts/package-macos\.sh|\.github/workflows/desktop-release\.yml)'; then
+                SHOULD_BUILD="false"
+              fi
+            fi
+          fi
+
+          PKG_VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' desktop/Cargo.toml | head -n 1)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            ARTIFACT_VERSION="${TAG_NAME#v}"
+            BUNDLE_VERSION="${ARTIFACT_VERSION%%-*}"
+            IS_NIGHTLY="false"
+            if [[ "$TAG_NAME" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            RELEASE_NAME="Network Doctor ${TAG_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG_NAME="${INPUT_TAG}"
+            ARTIFACT_VERSION="${TAG_NAME#v}"
+            BUNDLE_VERSION="${ARTIFACT_VERSION%%-*}"
+            IS_NIGHTLY="false"
+            if [[ "$TAG_NAME" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            RELEASE_NAME="Network Doctor ${TAG_NAME}"
+          else
+            TAG_NAME="nightly"
+            ARTIFACT_VERSION="nightly"
+            BUNDLE_VERSION="${PKG_VERSION}"
+            IS_NIGHTLY="true"
+            IS_PRERELEASE="true"
+            RELEASE_NAME="Network Doctor Nightly (${PKG_VERSION} · ${SHORT_SHA})"
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "tag_name=${TAG_NAME}"
+            echo "release_name=${RELEASE_NAME}"
+            echo "artifact_version=${ARTIFACT_VERSION}"
+            echo "bundle_version=${BUNDLE_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_nightly=${IS_NIGHTLY}"
+            echo "short_sha=${SHORT_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$SHOULD_BUILD" != "true" ]]; then
+            echo "No desktop/packaging changes in this push to main; skipping desktop release build."
+            exit 0
+          fi
+
+          # Generate commit changelog since the last stable v* tag (or last 20 commits)
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -v "^${TAG_NAME}$" | head -n 1 || true)"
+          if [[ -n "$PREV_TAG" ]]; then
+            RANGE="${PREV_TAG}..HEAD"
+            echo "### Changes since \`${PREV_TAG}\`" > release-changelog.md
+          else
+            RANGE="-n 20 HEAD"
+            echo "### Recent Changes" > release-changelog.md
+          fi
+          echo "" >> release-changelog.md
+          # shellcheck disable=SC2086
+          git log $RANGE --pretty=format:'- %s (`%h` by %an)' >> release-changelog.md
+          echo "" >> release-changelog.md
+
+      - name: Upload changelog artifact
+        if: steps.meta.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-changelog
+          path: release-changelog.md
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        working-directory: desktop
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package macOS .app, .dmg, and .zip
+        run: |
+          ./scripts/package-macos.sh \
+            --target "${{ matrix.target }}" \
+            --version "${{ needs.prepare.outputs.artifact_version }}" \
+            --bundle-version "${{ needs.prepare.outputs.bundle_version }}" \
+            --build-number "${{ github.run_number }}" \
+            --out-dir dist
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x64 (Experimental)
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.90.0
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: x86_64-pc-windows-msvc
+
+      - name: Build release binary
+        working-directory: desktop
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          $version = "${{ needs.prepare.outputs.artifact_version }}"
+          $stage = "dist/stage-win"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "desktop/target/x86_64-pc-windows-msvc/release/network-doctor.exe" "$stage/network-doctor.exe"
+          Copy-Item "desktop/README.md" "$stage/README.md"
+          $zipPath = "dist/Network-Doctor-$version-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-artifacts
+          path: dist/*.zip
+          if-no-files-found: warn
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-macos, build-windows]
+    if: always() && needs.prepare.outputs.should_build == 'true' && needs.prepare.result == 'success' && needs.build-macos.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+
+      - name: Collect assets and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find release-staging -type f \( -name "*.dmg" -o -name "*.zip" \) -exec cp {} release-assets/ \;
+          cp release-staging/release-changelog/release-changelog.md release-changelog.md
+          (
+            cd release-assets
+            sha256sum * > SHA256SUMS.txt
+          )
+          ls -lh release-assets
+
+      - name: Compose release notes
+        env:
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          ARTIFACT_VERSION: ${{ needs.prepare.outputs.artifact_version }}
+          BUNDLE_VERSION: ${{ needs.prepare.outputs.bundle_version }}
+          IS_NIGHTLY: ${{ needs.prepare.outputs.is_nightly }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          WIN_BUILT: ${{ needs.build-windows.result }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          {
+            echo "## Network Doctor Desktop (${ARTIFACT_VERSION})"
+            echo ""
+            echo "- **Build Commit**: \`${SHORT_SHA}\`"
+            echo "- **Package Version**: \`${BUNDLE_VERSION}\`"
+            echo "- **Built At**: ${BUILD_DATE}"
+            echo "- **Workflow Run**: [#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo ""
+            echo "### Downloads"
+            echo ""
+            echo "| Platform | Artifact |"
+            echo "| :--- | :--- |"
+            echo "| macOS Apple Silicon (M1/M2/M3/M4) | \`Network-Doctor-${ARTIFACT_VERSION}-macos-arm64.dmg\` / \`.zip\` |"
+            echo "| macOS Intel | \`Network-Doctor-${ARTIFACT_VERSION}-macos-x86_64.dmg\` / \`.zip\` |"
+            if [[ "$WIN_BUILT" == "success" ]] && ls release-assets/*windows*.zip >/dev/null 2>&1; then
+              echo "| Windows x64 (Experimental) | \`Network-Doctor-${ARTIFACT_VERSION}-windows-x86_64.zip\` |"
+            fi
+            echo "| Checksums | \`SHA256SUMS.txt\` |"
+            echo ""
+            echo "### macOS First-Launch Note"
+            echo ""
+            echo "Builds are currently ad-hoc signed. If macOS reports that **Network Doctor.app** cannot be opened or is damaged after dragging it into \`/Applications\`, run:"
+            echo ""
+            echo '```bash'
+            echo 'xattr -cr "/Applications/Network Doctor.app"'
+            echo '```'
+            echo ""
+            if [[ "$IS_NIGHTLY" == "true" ]]; then
+              cat release-changelog.md
+            fi
+          } > release-notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_NAME: ${{ needs.prepare.outputs.release_name }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          IS_NIGHTLY: ${{ needs.prepare.outputs.is_nightly }}
+        run: |
+          set -euo pipefail
+
+          PRERELEASE_FLAG=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          if [[ "$IS_NIGHTLY" == "true" ]]; then
+            # Keep the rolling nightly tag pointing at the latest main commit.
+            git tag -f "$TAG_NAME" "$GITHUB_SHA"
+            git push origin "refs/tags/${TAG_NAME}" --force
+
+            if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+              # Remove stale assets so rolling nightly never accumulates old files.
+              OLD_ASSETS="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name' || true)"
+              for asset in $OLD_ASSETS; do
+                gh release delete-asset "$TAG_NAME" "$asset" --yes || true
+              done
+              gh release edit "$TAG_NAME" \
+                --title "$RELEASE_NAME" \
+                --notes-file release-notes.md \
+                --prerelease
+              gh release upload "$TAG_NAME" release-assets/* --clobber
+            else
+              gh release create "$TAG_NAME" release-assets/* \
+                --title "$RELEASE_NAME" \
+                --notes-file release-notes.md \
+                --prerelease
+            fi
+          else
+            if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+              gh release edit "$TAG_NAME" \
+                --title "$RELEASE_NAME" \
+                --notes-file release-notes.md \
+                "${PRERELEASE_FLAG[@]}"
+              gh release upload "$TAG_NAME" release-assets/* --clobber
+            else
+              gh release create "$TAG_NAME" release-assets/* \
+                --target "$GITHUB_SHA" \
+                --title "$RELEASE_NAME" \
+                --notes-file release-notes.md \
+                --generate-notes \
+                "${PRERELEASE_FLAG[@]}"
+            fi
+          fi

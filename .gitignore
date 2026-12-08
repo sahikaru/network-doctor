@@ -12,3 +12,8 @@ scanner/wifi_scanner
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Desktop Rust build artifacts & release packages
+desktop/target/
+desktop/data/
+dist/
