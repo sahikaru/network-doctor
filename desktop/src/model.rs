@@ -369,7 +369,7 @@ pub struct AiDiagReport {
     pub fix_command: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TelemetryState {
     pub revision: u64,
     pub updated_at: DateTime<Local>,

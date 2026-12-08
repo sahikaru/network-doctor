@@ -22,9 +22,18 @@ Pure Rust native desktop & system tray client for **Network Doctor**, built with
 
 Requires latest Rust `stable` toolchain (Edition 2024, Rust `1.93+`, configured in `rust-toolchain.toml`).
 
+Run the native desktop tray app:
+
 ```bash
 cd desktop
 cargo run --release
+```
+
+Run the embedded single-core Web Panel (`--web`):
+
+```bash
+cd desktop
+cargo run --release -- --web --host 127.0.0.1 --port 8799
 ```
 
 Run checks and unit tests:

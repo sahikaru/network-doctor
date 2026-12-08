@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use chrono::Local;
 
-use crate::collectors::probe::{icmp_checksum, parse_ping_rtt_ms};
+use crate::collectors::probe::{icmp_checksum, is_google_sorry_location, parse_ping_rtt_ms};
 use crate::collectors::system::{
     normalize_mac, parse_windows_dns_servers, parse_windows_proxy_reg,
 };
@@ -25,6 +25,7 @@ use crate::model::{
     WifiBand, WifiStatus,
 };
 use crate::storage::resolve_data_dir_with;
+use crate::web_server::parse_request_line;
 
 struct Rng(u64);
 
@@ -502,5 +503,41 @@ fn prop_ping_stats_handles_both_stack_and_heap_windows() {
         if let (Some(min), Some(avg), Some(max)) = (stats.min_ms, stats.avg_ms, stats.max_ms) {
             assert!(min <= avg && avg <= max);
         }
+    }
+}
+
+#[test]
+fn prop_google_sorry_and_web_request_parser_invariants() {
+    let mut rng = Rng::from_env(0x5077_0007);
+
+    // Regression for commit 11cde44: Google /sorry/ IP-abuse challenge detection
+    for url in [
+        "https://www.google.com/sorry/index?continue=https://gemini.google.com/",
+        "https://www.google.com/SORRY/Index?q=1",
+        "/sorry/index",
+    ] {
+        assert!(is_google_sorry_location(url));
+    }
+    for safe in [
+        "https://gemini.google.com/app",
+        "https://aistudio.google.com/",
+        "https://api.anthropic.com/",
+    ] {
+        assert!(!is_google_sorry_location(safe));
+    }
+
+    // Web request line parser must never panic on arbitrary noise and parses valid paths accurately
+    assert_eq!(
+        parse_request_line("GET /api/claude/diag?force=1 HTTP/1.1"),
+        Some(("GET", "/api/claude/diag", "force=1"))
+    );
+    assert_eq!(
+        parse_request_line("POST /api/scan HTTP/1.1"),
+        Some(("POST", "/api/scan", ""))
+    );
+    assert_eq!(parse_request_line(""), None);
+    for _ in 0..500 {
+        let noise = rng.gen_ascii_noise(128);
+        let _ = parse_request_line(&noise);
     }
 }

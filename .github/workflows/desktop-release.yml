@@ -51,7 +51,7 @@ jobs:
           SHOULD_BUILD="true"
           if [[ "$EVENT_NAME" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
             if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              if ! git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA" | grep -qE '^(desktop/|scripts/package-macos\.sh|\.github/workflows/desktop-release\.yml)'; then
+              if ! git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA" | grep -qE '^(desktop/|web/index\.html|scripts/package-macos\.sh|\.github/workflows/desktop-release\.yml)'; then
                 SHOULD_BUILD="false"
               fi
             fi

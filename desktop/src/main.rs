@@ -12,6 +12,7 @@ mod property_tests;
 mod storage;
 mod tray;
 mod ui;
+mod web_server;
 
 use gpui_kit::{
     AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
@@ -21,7 +22,41 @@ use gpui_kit::{
 use crate::engine::EngineHandle;
 use crate::ui::NetworkDoctorView;
 
+fn parse_web_mode_args() -> Option<(String, u16)> {
+    let mut web_mode = false;
+    let mut host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let mut port = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8799);
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--web" | "--serve" => web_mode = true,
+            "--host" => {
+                if let Some(h) = args.next() {
+                    host = h;
+                }
+            }
+            "--port" => {
+                if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
+                    port = p;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    web_mode.then_some((host, port))
+}
+
 fn main() {
+    if let Some((host, port)) = parse_web_mode_args() {
+        web_server::serve(&host, port);
+        return;
+    }
+
     let engine = EngineHandle::start();
 
     gpui_kit::application()

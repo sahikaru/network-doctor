@@ -4,10 +4,9 @@
 Verifies:
 1. macOS ICNS generator binary framing, chunk closure, and embedded PNG CRC32 integrity.
 2. Rust toolchain consistency across rust-toolchain.toml and GitHub Actions workflows.
-3. Historical Google /sorry IP-abuse detection regression in gemini_diag.py.
+3. Single-core web panel asset presence and Rust Google /sorry regression coverage.
 """
 
-import os
 import re
 import struct
 import subprocess
@@ -91,27 +90,19 @@ def test_ci_toolchain_contract() -> None:
     print("[PASS] Rust toolchain contract aligned across rust-toolchain.toml and CI workflows")
 
 
-def test_google_sorry_regression_contract() -> None:
-    gemini_path = ROOT / "gemini_diag.py"
-    text = gemini_path.read_text(encoding="utf-8")
-    assert '"/sorry/" in loc.lower()' in text, "gemini_diag.py missing Google /sorry redirect detection"
-    # Verify detection predicate across varied case/query redirect locations
-    cases = [
-        "https://www.google.com/sorry/index?continue=https://gemini.google.com/",
-        "https://www.google.com/SORRY/Index?q=1",
-        "/sorry/index",
-    ]
-    for loc in cases:
-        assert "/sorry/" in loc.lower(), f"Failed to detect /sorry/ gate in {loc}"
-    for safe in ["https://gemini.google.com/app", "https://aistudio.google.com/"]:
-        assert "/sorry/" not in safe.lower(), f"False positive /sorry/ detection in {safe}"
-    print("[PASS] Google /sorry IP-abuse detection regression invariants")
+def test_single_core_web_and_sorry_contract() -> None:
+    probe_rs = ROOT / "desktop" / "src" / "collectors" / "probe.rs"
+    web_html = ROOT / "web" / "index.html"
+    assert web_html.is_file(), "Embedded web/index.html missing"
+    assert '"/sorry/"' in probe_rs.read_text(encoding="utf-8"), "Rust probe.rs missing Google /sorry/ detection"
+    assert "/api/stream" in web_html.read_text(encoding="utf-8"), "web/index.html missing SSE /api/stream integration"
+    print("[PASS] Single-core Rust web panel and Google /sorry/ detection contract verified")
 
 
 def main() -> None:
     test_icns_binary_invariants()
     test_ci_toolchain_contract()
-    test_google_sorry_regression_contract()
+    test_single_core_web_and_sorry_contract()
 
 
 if __name__ == "__main__":

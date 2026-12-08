@@ -3238,84 +3238,21 @@ fn snapshot_compare_bar(
         )
 }
 
-fn kv_row(
-    key: &str,
-    val: &str,
-    use_mono: bool,
-    mono: Option<SharedString>,
-    pal: UiPalette,
-) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .py(px(5.0))
-        .border_b_1()
-        .border_color(pal.border_subtle)
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .text_size(px(12.0))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(pal.fg_muted)
-                .child(key.to_string()),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.fg)
-                .when(use_mono, |el| el.when_some(mono, |el, f| el.font_family(f)))
-                .child(val.to_string()),
-        )
-}
-
-fn kv_row_last(
-    key: &str,
-    val: &str,
-    mono: Option<SharedString>,
-    pal: UiPalette,
-) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .pt(px(5.0))
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .text_size(px(12.0))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(pal.fg_muted)
-                .child(key.to_string()),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.fg)
-                .when_some(mono, |el, f| el.font_family(f))
-                .child(val.to_string()),
-        )
-}
-
-fn kv_row_colored(
+fn kv_row_inner(
     key: &str,
     val: &str,
     val_color: Hsla,
     mono: Option<SharedString>,
+    with_border: bool,
     pal: UiPalette,
 ) -> impl IntoElement {
     h_flex()
         .w_full()
         .min_w_0()
-        .py(px(5.0))
-        .border_b_1()
-        .border_color(pal.border_subtle)
+        .when(with_border, |el| {
+            el.py(px(5.0)).border_b_1().border_color(pal.border_subtle)
+        })
+        .when(!with_border, |el| el.pt(px(5.0)))
         .items_center()
         .justify_between()
         .gap(px(8.0))
@@ -3335,6 +3272,42 @@ fn kv_row_colored(
                 .when_some(mono, |el, f| el.font_family(f))
                 .child(val.to_string()),
         )
+}
+
+fn kv_row(
+    key: &str,
+    val: &str,
+    use_mono: bool,
+    mono: Option<SharedString>,
+    pal: UiPalette,
+) -> impl IntoElement {
+    kv_row_inner(
+        key,
+        val,
+        pal.fg,
+        use_mono.then_some(mono).flatten(),
+        true,
+        pal,
+    )
+}
+
+fn kv_row_last(
+    key: &str,
+    val: &str,
+    mono: Option<SharedString>,
+    pal: UiPalette,
+) -> impl IntoElement {
+    kv_row_inner(key, val, pal.fg, mono, false, pal)
+}
+
+fn kv_row_colored(
+    key: &str,
+    val: &str,
+    val_color: Hsla,
+    mono: Option<SharedString>,
+    pal: UiPalette,
+) -> impl IntoElement {
+    kv_row_inner(key, val, val_color, mono, true, pal)
 }
 
 fn fmt_ms(v: Option<f64>) -> String {

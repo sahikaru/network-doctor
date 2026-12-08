@@ -4,10 +4,9 @@
 > 100% 本地运行 · 隐私零上传。
 
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-black?logo=apple)
-![Desktop](https://img.shields.io/badge/Desktop-Rust%20%2B%20GPUI%20Kit-DEA584?logo=rust&logoColor=white)
-![Python](https://img.shields.io/badge/Web%20Edition-Python%203.9%2B%20(Stdlib%20Only)-3776AB?logo=python&logoColor=white)
-![Swift](https://img.shields.io/badge/Scanner-CoreWLAN%20%7C%20netsh%20WLAN-F05138?logo=swift&logoColor=white)
-![Storage](https://img.shields.io/badge/History-SQLite%20WAL%2024h-003B57?logo=sqlite&logoColor=white)
+![Core](https://img.shields.io/badge/Core-Rust%20Single--Core%20(GPUI%20%2B%20--web)-DEA584?logo=rust&logoColor=white)
+![Scanner](https://img.shields.io/badge/Scanner-CoreWLAN%20%7C%20netsh%20WLAN-F05138?logo=swift&logoColor=white)
+![Storage](https://img.shields.io/badge/Storage-Async%20Compacted%20JSONL-003B57)
 
 ## 桌面客户端一键下载（Rust 原生客户端）
 
@@ -162,64 +161,31 @@ PORT=9000 ./start.sh
 
 ## 系统架构与目录结构
 
-```mermaid
-flowchart LR
-    subgraph macOS["macOS 本地采集层"]
-        CW["scanner/wifi_scanner.swift\n(CoreWLAN 1s瞬时 + 按需频谱)"]
-        PING["ICMP Ping 流\n(网关 0.2s + 223.5.5.5 1s)"]
-        AUDIT["ARP OUI / DNS UDP / scutil\n(路由器识别与本机体检)"]
-        DOM["并发 HTTPS 域名探测\n(30s / 代理感知 / CDN PoP)"]
-    end
-
-    subgraph Backend["server.py (零依赖 Python 3)"]
-        API["REST API + SSE (300ms 推送)"]
-        DIAG["diagnostics.py\n(健康分 / 定责 / 向导)"]
-        DB["storage.py\n(SQLite WAL 24h + JSON)"]
-    end
-
-    subgraph Web["web/ 深色单页前端"]
-        UI["index.html / app.js / styles.css\n(纯原生 SVG 动态图表)"]
-        RES["research.html\n(竞品调研与规划)"]
-    end
-
-    CW --> API
-    PING --> API
-    AUDIT --> DIAG
-    DOM --> DB
-    DIAG --> API
-    DB --> API
-    API --> UI
-```
+Network Doctor 采用 **Rust 单核双端架构**：原生桌面客户端（GPUI）与 Web 控制台（`--web` / `./start.sh`）共用同一套 Rust 采集器、无子进程原生 ICMP、诊断引擎与异步持久化存储。
 
 ```text
 network-doctor/
-├── .github/workflows/       # GitHub Actions CI (fmt/clippy/test) 与自动编译发版 Release 工作流
-├── desktop/                 # 纯 Rust + GPUI Kit 跨平台桌面客户端源码 (macOS & Windows)
-│   ├── packaging/macos/     # Info.plist 模板与纯 Python Retina AppIcon.icns 生成器
-│   └── src/                 # CoreWLAN / netsh WLAN 采集、诊断引擎、托盘与 GPU 矢量图表
-├── scripts/
-│   └── package-macos.sh     # macOS .app / .dmg / .zip 自动化打包脚本
-├── start.sh                 # Web 版一键编译原生扫描器并启动本地服务
-├── server.py                # 零依赖多线程 HTTP / SSE 实时采集服务
-├── diagnostics.py           # 路由器 OUI 识别、DNS 测速、本机体检、健康分与域名探测
-├── claude_diag.py           # Claude Code 10 域名探测、IP 纯净度、Clash 规则审计与 AI TODO 生成
-├── gemini_diag.py           # Gemini / Antigravity 12 域名探测、Google 内部 GeoIP 与防直连泄露审计
-├── storage.py               # SQLite 24h 历史/事件/域名持久化存储
-├── scanner/
-│   └── wifi_scanner.swift   # macOS 原生 CoreWLAN 扫描器源码
+├── .github/workflows/             # GitHub Actions CI (fmt/clippy/test/invariants) 与自动发版 Release
+├── desktop/                       # Rust 单核源码（GPUI 桌面端 + 内置 --web HTTP/SSE 服务）
+│   ├── packaging/macos/           # Info.plist 模板与纯 Python Retina AppIcon.icns 生成器
+│   └── src/
+│       ├── main.rs                # 桌面端 / --web 双模式入口
+│       ├── web_server.rs          # 零依赖多线程 HTTP / SSE 服务（内嵌 web/index.html）
+│       ├── engine.rs              # 实时采集调度、并行刷新与 24h 监控引擎
+│       ├── diagnostics.rs         # 健康分、三段定责、信道推荐与零堆分配统计
+│       ├── storage.rs             # 后台异步原子写盘与 24h 日志自动压缩
+│       ├── collectors/            # CoreWLAN / netsh WLAN、原生 ICMP、路由 OUI、代理与 DNS 采集
+│       ├── ui/                    # GPUI 原生界面、主题与 GPU 矢量图表
+│       └── property_tests.rs      # 确定性属性测试与形式化不变量证明套件
 ├── web/
-│   ├── index.html           # 实时诊断与 24h 监控主界面
-│   ├── styles.css           # 深色模式样式
-│   ├── app.js               # 动态 SVG 频谱图、Ping 曲线、24h 趋势与交互逻辑
-│   ├── claude.html          # Claude Code 专项网络与防风控诊断页 (/claude)
-│   ├── gemini.html          # Gemini / Antigravity 专项诊断页 (/gemini)
-│   └── research.html        # 同类 Wi-Fi 诊断工具深度调研报告 (/research)
+│   └── index.html                 # 内嵌单页 Web 控制台（支持 SSE 实时流、5G 频谱、24h、Claude/Gemini）
+├── scripts/
+│   ├── package-macos.sh           # macOS .app / .dmg / .zip 自动化打包脚本
+│   └── test-invariants.py         # 跨仓库 ICNS / Toolchain / 合约不变量校验
 ├── docs/
-│   └── screenshots/         # README 脱敏演示截图
-└── data/                    # 运行时自动生成（已在 .gitignore 中忽略）
-    ├── history.db           # 24h SQLite 归档与毛刺事件日志
-    ├── domains.json         # 自定义 24h 监控域名列表
-    └── snapshots.json       # 优化前/优化后对比快照
+│   ├── competitive-analysis.md    # 同类 Wi-Fi 诊断工具竞品分析摘要
+│   └── screenshots/               # README 脱敏演示截图
+└── start.sh                       # 一键以 Rust 单核 --web 模式启动本地 Web 面板
 ```
 
 ---

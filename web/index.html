@@ -1,347 +1,307 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Network Doctor · 家庭 Wi-Fi 实时诊断与 24h 域名监控</title>
-  <link rel="stylesheet" href="/styles.css" />
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Network Doctor · Rust Single-Core Web Panel</title>
+<style>
+  :root {
+    --bg: #0b101b; --card: #121a2a; --card2: #172236; --border: #23324d;
+    --fg: #e6eefb; --muted: #8ea1bd; --good: #22c55e; --warn: #f59e0b;
+    --crit: #ef4444; --info: #38bdf8; --accent: #3b82f6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  a { color: var(--info); text-decoration: none; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 22px; background: var(--card); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+  .brand { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--card2); border: 1px solid var(--border); color: var(--muted); }
+  nav { display: flex; flex-wrap: wrap; gap: 6px; }
+  nav button, .btn { background: var(--card2); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
+  nav button.active, .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn:hover, nav button:hover { filter: brightness(1.12); }
+  main { max-width: 1240px; margin: 0 auto; padding: 18px 20px 40px; }
+  .banner { margin-bottom: 14px; padding: 10px 14px; border-radius: 10px; background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.35); font-size: 13px; display: none; }
+  .grid { display: grid; gap: 14px; }
+  .g2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+  .g3 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .card h3 { font-size: 14px; color: var(--muted); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+  .score { font-size: 46px; font-weight: 800; line-height: 1; }
+  .good { color: var(--good); } .warn { color: var(--warn); } .crit { color: var(--crit); } .info { color: var(--info); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+  .badge.Good { background: rgba(34,197,94,.16); color: var(--good); }
+  .badge.Warning { background: rgba(245,158,11,.16); color: var(--warn); }
+  .badge.Critical { background: rgba(239,68,68,.16); color: var(--crit); }
+  .badge.Info { background: rgba(56,189,248,.16); color: var(--info); }
+  .row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid rgba(35,50,77,.55); gap: 10px; }
+  .row:last-child { border-bottom: none; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid rgba(35,50,77,.6); }
+  th { color: var(--muted); font-weight: 600; }
+  .tab { display: none; } .tab.active { display: block; }
+  svg.chart { width: 100%; height: 150px; background: var(--card2); border-radius: 8px; }
+  .form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  input, select { background: var(--card2); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+  pre { background: var(--card2); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; color: #cbd5e1; margin-top: 8px; }
+</style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand-wrap">
-        <span id="liveDot" class="live-dot"></span>
-        <span class="brand-title">Network Doctor</span>
-        <nav class="site-nav" aria-label="主导航">
-          <a href="/" class="site-link active">主面板</a>
-          <a href="/claude" class="site-link">Claude 诊断</a>
-          <a href="/gemini" class="site-link">Gemini / AGY</a>
-          <a href="/research" class="site-link">竞品调研</a>
-        </nav>
+<header>
+  <div class="brand">
+    <span>Network Doctor</span>
+    <span class="pill" id="conn-pill">SSE 连接中...</span>
+    <span class="pill mono" id="speed-pill">↓ -- · ↑ --</span>
+  </div>
+  <nav id="nav-tabs">
+    <button data-tab="overview" class="active">总览诊断</button>
+    <button data-tab="spectrum">5G 频谱</button>
+    <button data-tab="watch24">24h 域名</button>
+    <button data-tab="claude">Claude 诊断</button>
+    <button data-tab="gemini">Gemini 诊断</button>
+    <button data-tab="system">本机体检</button>
+  </nav>
+  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+    <button class="btn" onclick="act('/api/refresh')">刷新全部</button>
+    <button class="btn" onclick="act('/api/snapshot')">存为基准</button>
+    <button class="btn primary" onclick="act('/api/burst')">30包复测</button>
+    <button class="btn" id="pause-btn" onclick="act('/api/ping/pause')">暂停 Ping</button>
+  </div>
+</header>
+
+<main>
+  <div id="banner" class="banner"></div>
+
+  <section id="tab-overview" class="tab active">
+    <div class="grid g3">
+      <div class="card">
+        <h3>综合健康总分 <span id="grade-badge" class="badge Info">--</span></h3>
+        <div style="display:flex;align-items:baseline;gap:14px;">
+          <div class="score" id="score-total">--</div>
+          <div class="muted" id="score-summary">等待实时采集…</div>
+        </div>
+        <div class="row" style="margin-top:10px;"><span>无线 Wi-Fi</span><strong class="mono" id="score-wifi">--</strong></div>
+        <div class="row"><span>内网稳定</span><strong class="mono" id="score-lan">--</strong></div>
+        <div class="row"><span>宽带与海外</span><strong class="mono" id="score-wan">--</strong></div>
       </div>
-      <div class="status-cluster">
-        <span id="statusBadge" class="meta-pill">连接中...</span>
-        <span id="awdlBadge" class="meta-pill muted">AWDL 检测中</span>
+      <div class="card">
+        <h3>当前无线与网关</h3>
+        <div id="wifi-kv"></div>
+      </div>
+      <div class="card">
+        <h3>路由器 3 步调优向导 <span class="muted" id="router-brand">--</span></h3>
+        <div class="muted" id="channel-reason" style="margin-bottom:8px;"></div>
+        <div id="router-steps"></div>
       </div>
     </div>
-    <div class="subbar">
-      <div class="subbar-inner">
-        <div class="view-tabs" role="tablist">
-          <button class="tab-btn active" data-view="all">全部总览</button>
-          <button class="tab-btn" data-view="health">体检与向导</button>
-          <button class="tab-btn" data-view="watch24">24h与域名</button>
-          <button class="tab-btn" data-view="diag">频谱与延迟</button>
-          <button class="tab-btn" data-view="compare">前后对比</button>
-        </div>
-        <div class="toolbar">
-          <button id="btnScan" class="act-btn">扫描频谱</button>
-          <button id="btnPause" class="act-btn">暂停 Ping</button>
-          <button id="btnSaveBaseline" class="act-btn">存为基准</button>
-          <button id="btnBurstAfter" class="act-btn primary">30 包复测</button>
-        </div>
+
+    <div class="card" style="margin-top:14px;">
+      <h3>三段式「卡顿定责」链路 <span id="blame-verdict" class="muted"></span></h3>
+      <div class="grid g3" id="blame-segs"></div>
+    </div>
+
+    <div class="grid g2" style="margin-top:14px;">
+      <div class="card">
+        <h3>实时网关 30 包 Ping 波形 <span class="mono muted" id="gw-summary">--</span></h3>
+        <svg id="ping-svg" class="chart" viewBox="0 0 560 150"></svg>
+      </div>
+      <div class="card">
+        <h3>大白话体检报告</h3>
+        <div id="diag-cards"></div>
       </div>
     </div>
-  </header>
+  </section>
 
-  <main class="container">
-    <div id="toast" class="toast hidden"></div>
-    <div id="errorBanner" class="error-banner hidden"></div>
+  <section id="tab-spectrum" class="tab">
+    <div class="card">
+      <h3>周边 Wi-Fi 频谱占用 <button class="btn" onclick="act('/api/scan')">立即扫描</button></h3>
+      <table><thead><tr><th>SSID</th><th>频段</th><th>信道</th><th>频宽</th><th>信号 (dBm)</th><th>状态</th></tr></thead>
+      <tbody id="ap-tbody"></tbody></table>
+    </div>
+  </section>
 
-    <!-- ==================== SECTION 0: 健康总分 + 三段式定责 ==================== -->
-    <section id="sectionHealth" class="view-section">
-      <div class="health-grid">
-        <!-- P0-1: Orb-style 0-100 Score Card -->
-        <div class="panel health-score-panel">
-          <div class="panel-head-row" style="margin-bottom:10px;">
-            <div>
-              <div class="panel-title">网络健康评分</div>
-              <div class="panel-sub" style="margin-bottom:0;" id="healthGradeSub">正在评估无线、稳定度与外网服务...</div>
-            </div>
-            <span class="mode-pill" id="scoreBadge">-- 分</span>
-          </div>
-          <div class="score-body">
-            <div class="score-ring-wrap" id="scoreRing"></div>
-            <div class="sub-scores">
-              <div class="sub-bar-item">
-                <div class="sub-bar-head"><span>无线信号与信道</span><strong id="subWireless">--</strong></div>
-                <div class="bar-track"><div class="bar-fill" id="barWireless" style="width:0%"></div></div>
-              </div>
-              <div class="sub-bar-item">
-                <div class="sub-bar-head"><span>内网延迟与稳定</span><strong id="subStability">--</strong></div>
-                <div class="bar-track"><div class="bar-fill" id="barStability" style="width:0%"></div></div>
-              </div>
-              <div class="sub-bar-item">
-                <div class="sub-bar-head"><span>宽带与海外/AI服务</span><strong id="subServices">--</strong></div>
-                <div class="bar-track"><div class="bar-fill" id="barServices" style="width:0%"></div></div>
-              </div>
-            </div>
-          </div>
-          <div class="plain-cards" id="plainCards"></div>
-        </div>
-
-        <!-- P0-2: 3-Segment Blame Pipeline -->
-        <div class="panel blame-panel">
-          <div class="panel-head-row" style="margin-bottom:10px;">
-            <div>
-              <div class="panel-title">卡顿来源定位</div>
-              <div class="panel-sub" style="margin-bottom:0;">一眼分清卡顿原因：室内 Wi-Fi、国内宽带，还是海外节点</div>
-            </div>
-            <span class="meta-pill muted" id="blameModeTag">实时定责</span>
-          </div>
-          <div class="pipeline-track" id="blamePipeline"></div>
-          <div class="blame-ratio-box" id="blameRatioBox"></div>
-          <div class="blame-verdict" id="blameVerdict">正在采集各链路延迟...</div>
-        </div>
+  <section id="tab-watch24" class="tab">
+    <div class="card">
+      <h3>24 小时关键域名持续监控 <button class="btn" onclick="act('/api/domains/probe')">立即全量探测</button></h3>
+      <div class="grid g3" id="domains-grid"></div>
+      <div class="form-row">
+        <input id="dom-name" placeholder="名称 (可选，如 OpenAI)" />
+        <input id="dom-url" placeholder="域名或 URL (如 example.com)" style="min-width:240px;" />
+        <select id="dom-mode"><option value="AutoProxy">跟随系统代理</option><option value="Direct">强制直连</option></select>
+        <button class="btn primary" onclick="addDomain()">添加监控</button>
       </div>
+    </div>
+    <div class="card" style="margin-top:14px;">
+      <h3>近 24h 异常事件日志</h3>
+      <div id="events-list"></div>
+    </div>
+  </section>
 
-      <!-- P0-3 Router Wizard + P1-2 Mac Local Audit -->
-      <div class="assist-grid">
-        <!-- P0-3: Router Brand Detection + 3-Step Wizard -->
-        <div class="panel wizard-panel">
-          <div class="panel-head-row">
-            <div>
-              <div class="panel-title">路由器 3 步调优</div>
-              <div class="panel-sub" id="routerMetaSub">正在识别网关设备厂商...</div>
-            </div>
-            <a id="routerAdminBtn" href="http://192.168.1.1" target="_blank" rel="noopener" class="mini-btn accent-link">打开后台 ↗</a>
-          </div>
-          <div class="router-chips" id="routerChips"></div>
-          <ol class="wizard-steps" id="wizardSteps"></ol>
-          <div class="wizard-footer">
-            <span class="wizard-hint" id="wizardAppHint">--</span>
-            <button id="btnWizardVerify" class="act-btn accent">我改好了，立即 30 包验收</button>
-          </div>
-        </div>
+  <section id="tab-claude" class="tab">
+    <div class="card">
+      <h3>Claude Code 专项网络与防风控诊断 <button class="btn primary" onclick="act('/api/claude/diag')">立即检测</button></h3>
+      <div id="claude-body"></div>
+    </div>
+  </section>
 
-        <!-- P1-2: Mac Local Network Audit -->
-        <div class="panel audit-panel">
-          <div class="panel-head-row">
-            <div>
-              <div class="panel-title">本机网络检查</div>
-              <div class="panel-sub">排查 Wi-Fi 排序、DNS 响应速度与代理分流冲突</div>
-            </div>
-            <button id="btnReAudit" class="mini-btn">重新体检</button>
-          </div>
-          <div class="audit-list" id="auditList">
-            <div class="muted-empty">正在执行本机网络体检...</div>
-          </div>
-          <div class="dns-bench-row" id="dnsBenchRow"></div>
-        </div>
+  <section id="tab-gemini" class="tab">
+    <div class="card">
+      <h3>Gemini / Antigravity 地区防送中与接口审计 <button class="btn primary" onclick="act('/api/gemini/diag')">立即检测</button></h3>
+      <div id="gemini-body"></div>
+    </div>
+  </section>
+
+  <section id="tab-system" class="tab">
+    <div class="grid g2">
+      <div class="card">
+        <h3>UDP DNS 速度对比 <button class="btn" onclick="act('/api/audit')">重新体检</button></h3>
+        <table><thead><tr><th>服务商</th><th>IP</th><th>延迟</th><th>状态</th></tr></thead><tbody id="dns-tbody"></tbody></table>
       </div>
-    </section>
-
-    <div class="section-divider" data-div="watch24"></div>
-
-    <!-- ==================== SECTION 1: 24小时域名监控 & 延迟趋势事件日志 ==================== -->
-    <section id="sectionWatch24" class="view-section">
-      <div class="section-header-row">
-        <div>
-          <h2 class="section-main-title">常用网站与 AI 服务监控</h2>
-        </div>
-        <div class="cmp-controls">
-          <div class="view-tabs" id="hoursTabs">
-            <button class="tab-btn" data-hours="1">近 1h</button>
-            <button class="tab-btn" data-hours="6">近 6h</button>
-            <button class="tab-btn active" data-hours="24">近 24h</button>
-          </div>
-          <button id="btnProbeDomains" class="act-btn primary">立即测速</button>
-        </div>
+      <div class="card">
+        <h3>系统代理、TUN 与接口状态</h3>
+        <div id="proxy-kv"></div>
       </div>
+    </div>
+  </section>
+</main>
 
-      <!-- Domain Watchlist Panel -->
-      <div class="panel">
-        <div class="panel-head-row" style="margin-bottom:14px;">
-          <div>
-            <div class="panel-title">24 小时可用率与响应延迟</div>
-            <div class="panel-sub" style="margin-bottom:0;">每 30 秒自动测速 · 点击卡片查看延迟趋势，下方可添加任意网站</div>
-          </div>
-        </div>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const fmtMs = (v) => (typeof v === "number" && Number.isFinite(v)) ? v.toFixed(1) + " ms" : "--";
+const fmtBps = (b) => b > 1048576 ? (b/1048576).toFixed(1)+" MB/s" : b > 1024 ? (b/1024).toFixed(1)+" KB/s" : b+" B/s";
 
-        <div class="domain-grid" id="domainGrid"></div>
+function setTab(name) {
+  document.querySelectorAll(".tab").forEach((el) => el.classList.toggle("active", el.id === "tab-" + name));
+  document.querySelectorAll("#nav-tabs button").forEach((el) => el.classList.toggle("active", el.dataset.tab === name));
+}
+document.querySelectorAll("#nav-tabs button").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
+const initPath = location.pathname.replace(/^\/+/, "");
+if (["claude", "gemini", "spectrum", "watch24", "system"].includes(initPath)) setTab(initPath);
 
-        <!-- Selected domain 24h latency chart -->
-        <div class="domain-detail-box" id="domainDetailBox">
-          <div class="panel-head-row" style="margin-bottom:8px;">
-            <div class="detail-title" id="domainChartTitle">域名延迟曲线</div>
-            <div class="section-meta" id="domainChartMeta">--</div>
-          </div>
-          <div id="domainTrendChart"></div>
-        </div>
+async function act(url, body) {
+  await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : "{}" });
+}
+async function addDomain() {
+  const url = $("dom-url").value.trim();
+  if (!url) return;
+  await act("/api/domains", { name: $("dom-name").value.trim(), url, mode: $("dom-mode").value });
+  $("dom-name").value = ""; $("dom-url").value = "";
+}
+async function delDomain(id) { await act("/api/domains/delete", { id }); }
 
-        <!-- Inline Add Domain Form -->
-        <form id="addDomainForm" class="add-domain-bar">
-          <input type="text" id="inDomName" placeholder="显示名称（选填，留空自动用域名）" />
-          <input type="text" id="inDomUrl" placeholder="输入域名或 URL（如 example.com 或 https://...）" required />
-          <select id="inDomMode">
-            <option value="auto">跟随系统代理 (推荐)</option>
-            <option value="direct">强制直连</option>
-          </select>
-          <button type="submit" class="act-btn accent">+ 添加 24h 监控</button>
-        </form>
-      </div>
+function renderPingSvg(samples) {
+  const svg = $("ping-svg");
+  if (!samples || !samples.length) { svg.innerHTML = ""; return; }
+  const vals = samples.map((s) => s.rtt_ms).filter((v) => typeof v === "number");
+  const maxV = Math.max(20, ...(vals.length ? vals : [20]));
+  const pts = samples.map((s, i) => {
+    const x = 16 + (i / Math.max(1, samples.length - 1)) * 528;
+    const y = typeof s.rtt_ms === "number" ? 135 - Math.min(1, s.rtt_ms / maxV) * 115 : 135;
+    return [x, y, s.rtt_ms];
+  });
+  const line = pts.filter((p) => typeof p[2] === "number").map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  const dots = pts.map((p) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3" fill="${typeof p[2]==="number" ? (p[2]>=25?"#f59e0b":"#38bdf8") : "#ef4444"}"/>`).join("");
+  svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${line}"/>${dots}`;
+}
 
-      <!-- P1-3: 24h Latency Rollup Trend + Spike Event Log -->
-      <div class="history-grid">
-        <div class="panel">
-          <div class="panel-head-row">
-            <div>
-              <div class="panel-title" id="histTrendTitle">24 小时网关与公网延迟</div>
-              <div class="panel-sub">每 30 秒记录均值与峰值，排查晚高峰拥堵与周期抖动</div>
-            </div>
-            <span class="scan-age" id="histCountBadge">0 条记录</span>
-          </div>
-          <div id="historyTrendChart"></div>
-          <div class="legend-row" style="margin-top:10px;">
-            <span class="legend-item"><span class="swatch-line" style="background:#4da3ff;"></span>网关均值 (ms)</span>
-            <span class="legend-item"><span class="swatch-line" style="background:#f87171;"></span>网关峰值 (ms)</span>
-            <span class="legend-item"><span class="swatch-line" style="background:#34d399;"></span>国内公网 223.5.5.5 (ms)</span>
-          </div>
-        </div>
+function renderAi(elId, r) {
+  const el = $(elId);
+  if (!r || (!r.last_run && !r.running)) { el.innerHTML = `<p class="muted">点击右上角「立即检测」运行全量端点与出口风控扫描。</p>`; return; }
+  if (r.running) { el.innerHTML = `<p class="info">正在并发探测核心端点与出口归属…</p>`; return; }
+  const rows = (r.probes || []).map((p) => `<tr><td class="mono">${esc(p.host)}</td><td>${esc(p.role)}</td><td><span class="badge ${p.ok?"Good":"Critical"}">${p.ok?"OK":"FAIL"}</span></td><td class="mono">${fmtMs(p.latency_ms)}</td><td>${esc(p.cdn_pop||"--")}</td><td class="muted">${esc(p.note)}</td></tr>`).join("");
+  const findings = (r.findings || []).map((f) => `<div class="row"><div><span class="badge ${esc(f.severity)}">${esc(f.title)}</span><div class="muted">${esc(f.detail)}</div></div></div>`).join("");
+  el.innerHTML = `
+    <div class="grid g3" style="margin-bottom:12px;">
+      <div class="card"><h3>出口 IP</h3><strong class="mono">${esc(r.egress_ip||"--")}</strong><div class="muted">${esc(r.egress_country||"--")} · ${esc(r.egress_org||"--")}</div></div>
+      <div class="card"><h3>综合风险评级</h3><strong>${esc(r.risk_level)}</strong><div class="muted">TUN: ${r.tun_active?"已接管":"未检测到"} · IPv6: ${r.ipv6_leak?"存在公网":"安全"}</div></div>
+      <div class="card"><h3>可达端点</h3><strong class="mono">${(r.probes||[]).filter(p=>p.ok).length} / ${(r.probes||[]).length}</strong></div>
+    </div>
+    ${findings}
+    <table style="margin-top:10px;"><thead><tr><th>端点</th><th>作用</th><th>状态</th><th>延迟</th><th>CDN</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>
+    ${r.fix_command ? `<pre>${esc(r.fix_command)}</pre>` : ""}`;
+}
 
-        <div class="panel">
-          <div class="panel-head-row">
-            <div>
-              <div class="panel-title">卡顿与异常记录</div>
-              <div class="panel-sub">自动抓拍 ≥25ms 延迟毛刺、丢包、信道切换与站点超时</div>
-            </div>
-            <span class="scan-age" id="eventCountBadge">0 条事件</span>
-          </div>
-          <div class="event-list" id="eventList">
-            <div class="muted-empty">目前一切平稳，暂无异常毛刺或断流事件。</div>
-          </div>
-        </div>
-      </div>
-    </section>
+function render(st) {
+  $("speed-pill").textContent = `↓ ${fmtBps(st.total_rx_bps||0)} · ↑ ${fmtBps(st.total_tx_bps||0)}`;
+  $("pause-btn").textContent = st.paused ? "恢复 Ping" : "暂停 Ping";
+  const banner = $("banner");
+  if (st.status_banner) { banner.style.display = "block"; banner.textContent = st.status_banner; } else { banner.style.display = "none"; }
 
-    <div class="section-divider" data-div="diag"></div>
+  const h = st.health || {};
+  $("score-total").textContent = h.total ?? "--";
+  $("score-total").className = "score " + (h.total >= 80 ? "good" : h.total >= 55 ? "warn" : "crit");
+  $("grade-badge").textContent = h.grade || "--";
+  $("grade-badge").className = "badge " + (h.total >= 80 ? "Good" : h.total >= 55 ? "Warning" : "Critical");
+  $("score-summary").textContent = h.summary || "";
+  $("score-wifi").textContent = `${h.wifi_score ?? "--"} / 100`;
+  $("score-lan").textContent = `${h.lan_score ?? "--"} / 100`;
+  $("score-wan").textContent = `${h.wan_score ?? "--"} / 100`;
 
-    <!-- ==================== SECTION 2: 实时无线诊断 (图1动态版) ==================== -->
-    <section id="sectionDiag" class="view-section">
-      <div class="section-header-row">
-        <h2 class="section-main-title">Wi-Fi 信号与信道分析</h2>
-        <div class="section-meta" id="diagMeta">CoreWLAN · 实时采样</div>
-      </div>
+  const w = st.wifi || {};
+  $("wifi-kv").innerHTML = [
+    ["SSID / 接口", `${w.ssid || "未连接"} (${w.interface_name || "--"})`],
+    ["信道 / 频宽", w.channel ? `Ch ${w.channel} · ${w.width_mhz}MHz (${w.band || "--"})` : "--"],
+    ["信号 / SNR", w.connected ? `${w.rssi_dbm} dBm (SNR ${w.snr_db} dB)` : "--"],
+    ["协商速率 / PHY", w.connected ? `${Math.round(w.tx_rate_mbps||0)} Mbps · ${w.phy_mode||"--"}` : "--"],
+    ["默认网关", st.gateway_ip || "--"],
+  ].map(([k,v]) => `<div class="row"><span class="muted">${k}</span><span class="mono">${esc(v)}</span></div>`).join("");
 
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">当前频段与信道</div>
-          <div class="kpi-val" id="kpiChannel">--</div>
-          <div class="kpi-sub" id="kpiChannelSub">正在采集无线参数...</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">信号 / 底噪 (SNR)</div>
-          <div class="kpi-val" id="kpiRssi">-- / --</div>
-          <div class="kpi-sub" id="kpiRssiSub">--</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">协商速率 / MCS</div>
-          <div class="kpi-val" id="kpiRate">-- M</div>
-          <div class="kpi-sub" id="kpiRateSub">--</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">网关 Ping 抖动</div>
-          <div class="kpi-val" id="kpiPing">-- ms</div>
-          <div class="kpi-sub" id="kpiPingSub">--</div>
-        </div>
-      </div>
+  const rt = st.router || {};
+  $("router-brand").textContent = rt.brand || "--";
+  $("channel-reason").textContent = rt.channel_reason || "";
+  $("router-steps").innerHTML = (rt.steps || []).map((s,i) => `<div class="row"><span>${i+1}. ${esc(s)}</span></div>`).join("");
 
-      <!-- Panel 1.1: 5GHz Spectrum -->
-      <div class="panel">
-        <div class="panel-head-row">
-          <div>
-            <div class="panel-title" id="spectrumTitle">1. 实测 5GHz 信道频谱占用（36–64 vs 149–165）</div>
-            <div class="panel-sub" id="spectrumSub">来源：macOS CoreWLAN 实时扫描，越靠上信号越强、同频抢占越明显（悬停可查看详情）</div>
-          </div>
-          <div class="scan-age" id="scanAge">等待扫描...</div>
-        </div>
-        <div class="chart-wrap">
-          <div id="spectrumChart"></div>
-          <div id="spectrumTooltip" class="svg-tooltip hidden"></div>
-        </div>
-        <div class="legend-row" id="spectrumLegend"></div>
-        <div class="neighbors-24g" id="neighbors24g"></div>
-      </div>
+  const b = st.blame || {};
+  $("blame-verdict").textContent = b.verdict || "";
+  $("blame-segs").innerHTML = [b.wifi_segment, b.isp_segment, b.overseas_segment].filter(Boolean).map((seg) => `
+    <div class="card">
+      <h3>${esc(seg.title)} <span class="badge ${esc(seg.severity)}">${esc(seg.severity)}</span></h3>
+      <div class="mono" style="font-size:22px;font-weight:700;">${fmtMs(seg.latency_ms)}</div>
+      <div class="muted" style="margin-top:4px;">${esc(seg.detail)}</div>
+    </div>`).join("");
 
-      <!-- Panel 1.2: Live Ping -->
-      <div class="panel">
-        <div class="panel-head-row">
-          <div>
-            <div class="panel-title" id="livePingTitle">2. 局域网网关实时延迟（最近 30 次 Ping · 0.2s 间隔）</div>
-            <div class="panel-sub" id="livePingSub">正在建立网关 Ping 流...</div>
-          </div>
-          <div class="inet-chip" id="inetChip">公网 223.5.5.5：-- ms</div>
-        </div>
-        <div class="chart-wrap">
-          <div id="livePingChart"></div>
-        </div>
-        <div class="footnote" id="diagFootnote">正在分析无线环境根因...</div>
-      </div>
-    </section>
+  const gs = st.gw_stats || {};
+  $("gw-summary").textContent = `均值 ${fmtMs(gs.avg_ms)} · 峰值 ${fmtMs(gs.max_ms)} · 抖动 ${fmtMs(gs.jitter_ms)} · 丢包 ${(gs.loss_pct||0).toFixed(1)}%`;
+  renderPingSvg(st.gw_samples || []);
 
-    <div class="section-divider" data-div="compare"></div>
+  $("diag-cards").innerHTML = (st.diagnoses || []).map((d) => `
+    <div class="row"><div><span class="badge ${esc(d.severity)}">${esc(d.title)}</span><div class="muted" style="margin-top:4px;">${esc(d.detail)}</div><div style="font-size:12px;margin-top:2px;">→ ${esc(d.action)}</div></div></div>`).join("");
 
-    <!-- ==================== SECTION 3: 优化前后对比 (图2动态版) ==================== -->
-    <section id="sectionCompare" class="view-section">
-      <div class="section-header-row">
-        <h2 class="section-main-title" id="cmpTitle">Wi-Fi 优化前后实测对比</h2>
-        <div class="cmp-controls">
-          <span class="section-meta" id="cmpMeta">同口径 30 包 0.2s 采样</span>
-          <button id="btnLockAfter" class="mini-btn" title="将当前实时结果锁定为优化后快照">锁定当前为优化后</button>
-          <button id="btnLiveAfter" class="mini-btn hidden" title="恢复与实时流动态对比">切回实时对比</button>
-        </div>
-      </div>
+  $("ap-tbody").innerHTML = (st.nearby_aps || []).map((a) => `<tr><td>${esc(a.ssid)}</td><td>${esc(a.band)}</td><td class="mono">${a.channel}</td><td class="mono">${a.width_mhz}MHz</td><td class="mono">${a.rssi_dbm}</td><td>${a.is_current?'<span class="badge Good">当前连接</span>':""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">暂无周边 AP 数据，请点击「立即扫描」。</td></tr>`;
 
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">网关平均延迟</div>
-          <div class="kpi-val blue" id="cmpAvg">-- ms</div>
-          <div class="kpi-sub" id="cmpAvgSub">--</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">网关峰值延迟</div>
-          <div class="kpi-val blue" id="cmpMax">-- ms</div>
-          <div class="kpi-sub" id="cmpMaxSub">--</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">延迟抖动 (stddev)</div>
-          <div class="kpi-val blue" id="cmpStd">-- ms</div>
-          <div class="kpi-sub" id="cmpStdSub">--</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">协商速率 / 底噪</div>
-          <div class="kpi-val blue" id="cmpRateNoise">--</div>
-          <div class="kpi-sub" id="cmpRateNoiseSub">--</div>
-        </div>
-      </div>
+  $("domains-grid").innerHTML = (st.domains || []).map((d) => `
+    <div class="card">
+      <h3>${esc(d.target.name)} <span class="badge ${d.last_ok===true?"Good":d.last_ok===false?"Critical":"Info"}">${d.last_ok===true?fmtMs(d.last_latency_ms):d.last_ok===false?"异常":"等待"}</span></h3>
+      <div class="muted mono">${esc(d.target.url)}</div>
+      <div class="row"><span class="muted">24h 可用率</span><span class="mono">${(d.uptime_pct||0).toFixed(1)}% · ${esc(d.last_cdn_pop||"--")}</span></div>
+      ${d.target.builtin ? "" : `<button class="btn" style="margin-top:6px;font-size:12px;" onclick="delDomain('${esc(d.target.id)}')">删除</button>`}
+    </div>`).join("");
 
-      <div class="panel">
-        <div class="panel-title" id="cmpChartTitle">局域网网关延迟曲线对比（30 次连续 Ping）</div>
-        <div class="panel-sub" id="cmpChartSub">--</div>
-        <div class="chart-wrap">
-          <div id="cmpPingChart"></div>
-        </div>
-        <div class="legend-col" id="cmpLegend"></div>
-      </div>
+  $("events-list").innerHTML = (st.events || []).slice(0, 25).map((e) => `<div class="row"><span><span class="badge ${esc(e.severity)}">${esc(e.category)}</span> ${esc(e.message)}</span><span class="muted mono">${esc((e.timestamp||"").slice(11,19))}</span></div>`).join("") || `<p class="muted">近 24 小时暂无异常事件。</p>`;
 
-      <div class="table-section-head">
-        优化前后实测对比（30 包 × 0.2s Ping <span class="code-pill" id="cmpGwPill">192.168.1.1</span>）
-      </div>
-      <div class="table-wrap">
-        <table class="cmp-table">
-          <thead>
-            <tr>
-              <th style="width:18%;">指标</th>
-              <th style="width:25%;" id="thBefore">优化前基准</th>
-              <th style="width:25%;" id="thAfter">优化后（实时）</th>
-              <th style="width:32%;">变化</th>
-            </tr>
-          </thead>
-          <tbody id="cmpTableBody"></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
+  renderAi("claude-body", st.claude_diag);
+  renderAi("gemini-body", st.gemini_diag);
 
-  <script src="/app.js"></script>
+  $("dns-tbody").innerHTML = (st.dns_benchmarks || []).map((d) => `<tr><td>${esc(d.name)}</td><td class="mono">${esc(d.server)}</td><td class="mono">${fmtMs(d.rtt_ms)}</td><td>${d.is_system?'<span class="badge Info">当前系统</span>':(d.ok?'<span class="badge Good">可用</span>':'<span class="badge Critical">超时</span>')}</td></tr>`).join("");
+  const p = st.proxy || {};
+  $("proxy-kv").innerHTML = [
+    ["HTTP 代理", p.http_proxy || "未启用"],
+    ["HTTPS 代理", p.https_proxy || "未启用"],
+    ["SOCKS5 代理", p.socks_proxy || "未启用"],
+    ["TUN 虚拟网卡", (p.tun_interfaces||[]).join(", ") || "未检测到"],
+    ["系统 DNS", (p.system_dns||[]).join(", ") || "默认 DHCP"],
+    ["公网 IPv6", (p.ipv6_addresses||[]).join(", ") || "无"],
+  ].map(([k,v]) => `<div class="row"><span class="muted">${k}</span><span class="mono">${esc(v)}</span></div>`).join("");
+}
+
+fetch("/api/state").then((r) => r.json()).then(render).catch(() => {});
+const es = new EventSource("/api/stream");
+es.onopen = () => { $("conn-pill").textContent = "SSE 实时已连接"; $("conn-pill").className = "pill good"; };
+es.onmessage = (ev) => { try { render(JSON.parse(ev.data)); } catch {} };
+es.onerror = () => { $("conn-pill").textContent = "SSE 重连中..."; $("conn-pill").className = "pill warn"; };
+</script>
 </body>
 </html>

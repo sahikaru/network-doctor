@@ -553,6 +553,28 @@ fn fetch_egress_info(
     (None, None, None, None)
 }
 
+/// Detects Google `/sorry/` IP-abuse challenge redirects regardless of letter casing.
+pub(crate) fn is_google_sorry_location(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("/sorry/")
+}
+
+fn probe_ai_matrix(
+    endpoints: &[(&str, &str, &str)],
+    proxy_url: Option<&str>,
+) -> Vec<AiEndpointProbe> {
+    let handles: Vec<_> = endpoints
+        .iter()
+        .map(|&(host, role, url)| {
+            let host = host.to_string();
+            let role = role.to_string();
+            let url = url.to_string();
+            let p = proxy_url.map(str::to_string);
+            std::thread::spawn(move || probe_ai_host(&host, &role, &url, p.as_deref()))
+        })
+        .collect();
+    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+}
+
 fn probe_ai_host(host: &str, role: &str, url: &str, proxy_url: Option<&str>) -> AiEndpointProbe {
     let agent = build_agent(proxy_url, 6);
     let start = Instant::now();
@@ -566,23 +588,35 @@ fn probe_ai_host(host: &str, role: &str, url: &str, proxy_url: Option<&str>) -> 
         Ok(resp) => {
             let status = resp.status();
             let cdn_pop = extract_cdn_pop(&resp);
+            let google_sorry = is_google_sorry_location(resp.get_url());
             AiEndpointProbe {
                 host: host.to_string(),
                 role: role.to_string(),
-                ok: status < 500,
+                ok: status < 500 && !google_sorry,
                 status_code: Some(status),
                 latency_ms: Some(elapsed_ms),
                 cdn_pop,
-                cf_blocked: false,
-                note: format!("HTTP {status} · 正常连通"),
+                cf_blocked: google_sorry,
+                note: if google_sorry {
+                    "触发 Google /sorry IP 滥用风控页".to_string()
+                } else {
+                    format!("HTTP {status} · 正常连通")
+                },
             }
         }
         Err(ureq::Error::Status(code, resp)) => {
             let cdn_pop = extract_cdn_pop(&resp);
             let is_cf = resp.header("cf-ray").is_some();
-            let cf_blocked = code == 403 && is_cf && !host.starts_with("api.");
-            let ok = matches!(code, 400 | 401 | 404 | 405) || (code == 403 && !cf_blocked);
-            let note = if cf_blocked {
+            let google_sorry = is_google_sorry_location(resp.get_url())
+                || resp
+                    .header("location")
+                    .is_some_and(is_google_sorry_location);
+            let cf_blocked = google_sorry || (code == 403 && is_cf && !host.starts_with("api."));
+            let ok = !google_sorry
+                && (matches!(code, 400 | 401 | 404 | 405) || (code == 403 && !cf_blocked));
+            let note = if google_sorry {
+                "触发 Google /sorry IP 滥用风控页".to_string()
+            } else if cf_blocked {
                 "命中 Cloudflare 403 风控盾".to_string()
             } else if matches!(code, 401 | 404 | 405) {
                 format!("HTTP {code} · 端点可达 (需鉴权)")
@@ -663,15 +697,7 @@ pub fn run_claude_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
         ),
     ];
 
-    let handles: Vec<_> = endpoints
-        .into_iter()
-        .map(|(host, role, url)| {
-            let p = proxy_url.clone();
-            std::thread::spawn(move || probe_ai_host(host, role, url, p.as_deref()))
-        })
-        .collect();
-
-    let probes: Vec<AiEndpointProbe> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    let probes = probe_ai_matrix(&endpoints, proxy_url.as_deref());
 
     let blocked_count = probes.iter().filter(|p| p.cf_blocked).count();
     let failed_count = probes.iter().filter(|p| !p.ok).count();
@@ -826,15 +852,7 @@ pub fn run_gemini_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
         ),
     ];
 
-    let handles: Vec<_> = endpoints
-        .into_iter()
-        .map(|(host, role, url)| {
-            let p = proxy_url.clone();
-            std::thread::spawn(move || probe_ai_host(host, role, url, p.as_deref()))
-        })
-        .collect();
-
-    let probes: Vec<AiEndpointProbe> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    let probes = probe_ai_matrix(&endpoints, proxy_url.as_deref());
 
     let failed_count = probes.iter().filter(|p| !p.ok).count();
     let ipv6_leak = !proxy.ipv6_addresses.is_empty();

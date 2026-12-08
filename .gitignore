@@ -1,19 +1,10 @@
 # Runtime & personal local data (never commit user Wi-Fi history or snapshots)
-data/*.db
-data/*.db-wal
-data/*.db-shm
-data/snapshots.json
-data/domains.json
-
-# Compiled native macOS binary (auto-built by start.sh on first run)
-scanner/wifi_scanner
-
-# Python & macOS artifacts
-__pycache__/
-*.py[cod]
-.DS_Store
-
-# Desktop Rust build artifacts & release packages
-desktop/target/
+data/
 desktop/data/
+
+# Rust build artifacts & release packages
+desktop/target/
 dist/
+
+# macOS Finder metadata
+.DS_Store
