@@ -20,7 +20,7 @@ Pure Rust native desktop & system tray client for **Network Doctor**, built with
 
 ## Local Development
 
-Requires Rust `1.90.0+` (Edition 2024, pinned in `rust-toolchain.toml`).
+Requires latest Rust `stable` toolchain (Edition 2024, Rust `1.93+`, configured in `rust-toolchain.toml`).
 
 ```bash
 cd desktop
