@@ -1,21 +1,40 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 
 use chrono::{Duration, Local};
 
 use crate::model::{AnomalyEvent, DomainTarget, HistoryPoint, SnapshotStore, default_domains};
 
+const MAX_HISTORY_POINTS: usize = 2880;
+const MAX_ANOMALY_EVENTS: usize = 200;
+const COMPACT_INTERVAL_WRITES: usize = 256;
+
+enum PersistJob {
+    SaveDomains(Vec<DomainTarget>),
+    SaveSnapshots(SnapshotStore),
+    AppendHistory(HistoryPoint),
+    AppendEvent(AnomalyEvent),
+}
+
 pub struct Storage {
     dir: PathBuf,
+    tx: mpsc::Sender<PersistJob>,
 }
 
 impl Storage {
     pub fn open() -> Self {
         let dir = resolve_data_dir();
         let _ = fs::create_dir_all(&dir);
-        Self { dir }
+        let (tx, rx) = mpsc::channel::<PersistJob>();
+        let worker_dir = dir.clone();
+        let _ = thread::Builder::new()
+            .name("nd-storage".into())
+            .spawn(move || storage_writer_loop(worker_dir, rx));
+        Self { dir, tx }
     }
 
     fn domains_path(&self) -> PathBuf {
@@ -48,9 +67,7 @@ impl Storage {
     }
 
     pub fn save_domains(&self, domains: &[DomainTarget]) {
-        if let Ok(json) = serde_json::to_string_pretty(domains) {
-            let _ = fs::write(self.domains_path(), json);
-        }
+        let _ = self.tx.send(PersistJob::SaveDomains(domains.to_vec()));
     }
 
     pub fn load_snapshots(&self) -> SnapshotStore {
@@ -64,68 +81,142 @@ impl Storage {
     }
 
     pub fn save_snapshots(&self, store: &SnapshotStore) {
-        if let Ok(json) = serde_json::to_string_pretty(store) {
-            let _ = fs::write(self.snapshots_path(), json);
-        }
+        let _ = self.tx.send(PersistJob::SaveSnapshots(store.clone()));
     }
 
     pub fn load_history_24h(&self) -> VecDeque<HistoryPoint> {
-        let cutoff = Local::now() - Duration::hours(24);
-        let mut out = VecDeque::with_capacity(2880);
-        let Ok(file) = fs::File::open(self.history_path()) else {
-            return out;
-        };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if let Ok(pt) = serde_json::from_str::<HistoryPoint>(&line)
-                && pt.timestamp >= cutoff
-            {
-                out.push_back(pt);
-            }
-        }
-        while out.len() > 2880 {
-            out.pop_front();
-        }
-        out
+        load_history_from_path(&self.history_path())
     }
 
     pub fn append_history(&self, point: &HistoryPoint) {
-        if let Ok(line) = serde_json::to_string(point)
-            && let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.history_path())
-        {
-            let _ = writeln!(file, "{line}");
-        }
+        let _ = self.tx.send(PersistJob::AppendHistory(point.clone()));
     }
 
     pub fn load_events_24h(&self) -> VecDeque<AnomalyEvent> {
-        let cutoff = Local::now() - Duration::hours(24);
-        let mut out = VecDeque::with_capacity(200);
-        let Ok(file) = fs::File::open(self.events_path()) else {
-            return out;
-        };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if let Ok(ev) = serde_json::from_str::<AnomalyEvent>(&line)
-                && ev.timestamp >= cutoff
-            {
-                out.push_back(ev);
-            }
-        }
-        while out.len() > 200 {
-            out.pop_front();
-        }
-        out
+        load_events_from_path(&self.events_path())
     }
 
     pub fn append_event(&self, event: &AnomalyEvent) {
-        if let Ok(line) = serde_json::to_string(event)
-            && let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.events_path())
+        let _ = self.tx.send(PersistJob::AppendEvent(event.clone()));
+    }
+}
+
+fn atomic_write(path: &Path, content: &[u8]) {
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, content).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::write(path, content);
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn load_history_from_path(path: &Path) -> VecDeque<HistoryPoint> {
+    let cutoff = Local::now() - Duration::hours(24);
+    let mut out = VecDeque::with_capacity(MAX_HISTORY_POINTS);
+    let Ok(file) = fs::File::open(path) else {
+        return out;
+    };
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if let Ok(pt) = serde_json::from_str::<HistoryPoint>(&line)
+            && pt.timestamp >= cutoff
         {
-            let _ = writeln!(file, "{line}");
+            out.push_back(pt);
+        }
+    }
+    while out.len() > MAX_HISTORY_POINTS {
+        out.pop_front();
+    }
+    out
+}
+
+fn load_events_from_path(path: &Path) -> VecDeque<AnomalyEvent> {
+    let cutoff = Local::now() - Duration::hours(24);
+    let mut out = VecDeque::with_capacity(MAX_ANOMALY_EVENTS);
+    let Ok(file) = fs::File::open(path) else {
+        return out;
+    };
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if let Ok(ev) = serde_json::from_str::<AnomalyEvent>(&line)
+            && ev.timestamp >= cutoff
+        {
+            out.push_back(ev);
+        }
+    }
+    while out.len() > MAX_ANOMALY_EVENTS {
+        out.pop_front();
+    }
+    out
+}
+
+fn compact_jsonl<T: serde::Serialize>(path: &Path, items: &VecDeque<T>) {
+    let tmp = path.with_extension("compact.tmp");
+    let Ok(file) = fs::File::create(&tmp) else {
+        return;
+    };
+    let mut writer = BufWriter::new(file);
+    for item in items {
+        if let Ok(line) = serde_json::to_string(item) {
+            let _ = writeln!(writer, "{line}");
+        }
+    }
+    if writer.flush().is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Dedicated background persistence loop so state mutex holders never block on disk I/O.
+fn storage_writer_loop(dir: PathBuf, rx: mpsc::Receiver<PersistJob>) {
+    let domains_path = dir.join("domains.json");
+    let snapshots_path = dir.join("snapshots.json");
+    let history_path = dir.join("history.jsonl");
+    let events_path = dir.join("events.jsonl");
+
+    let mut history_writes = 0usize;
+    let mut event_writes = 0usize;
+
+    while let Ok(job) = rx.recv() {
+        match job {
+            PersistJob::SaveDomains(domains) => {
+                if let Ok(json) = serde_json::to_string_pretty(&domains) {
+                    atomic_write(&domains_path, json.as_bytes());
+                }
+            }
+            PersistJob::SaveSnapshots(store) => {
+                if let Ok(json) = serde_json::to_string_pretty(&store) {
+                    atomic_write(&snapshots_path, json.as_bytes());
+                }
+            }
+            PersistJob::AppendHistory(point) => {
+                if let Ok(line) = serde_json::to_string(&point)
+                    && let Ok(mut file) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&history_path)
+                {
+                    let _ = writeln!(file, "{line}");
+                }
+                history_writes += 1;
+                if history_writes >= COMPACT_INTERVAL_WRITES {
+                    history_writes = 0;
+                    let kept = load_history_from_path(&history_path);
+                    compact_jsonl(&history_path, &kept);
+                }
+            }
+            PersistJob::AppendEvent(event) => {
+                if let Ok(line) = serde_json::to_string(&event)
+                    && let Ok(mut file) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&events_path)
+                {
+                    let _ = writeln!(file, "{line}");
+                }
+                event_writes += 1;
+                if event_writes >= COMPACT_INTERVAL_WRITES {
+                    event_writes = 0;
+                    let kept = load_events_from_path(&events_path);
+                    compact_jsonl(&events_path, &kept);
+                }
+            }
         }
     }
 }

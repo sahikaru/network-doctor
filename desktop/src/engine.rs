@@ -154,13 +154,11 @@ fn realtime_loop(
         let (gw_rtt, wan_rtt) = if skip_ping {
             (None, None)
         } else {
-            let gw_ip = cached_gw.clone();
-            let gw_handle = thread::spawn(move || gw_ip.as_deref().and_then(probe::ping_once));
+            // Run WAN ping on a helper thread while probing gateway on the current thread
+            // to halve per-second OS thread spawning overhead.
             let wan_handle = thread::spawn(|| probe::ping_once("223.5.5.5"));
-            (
-                gw_handle.join().ok().flatten(),
-                wan_handle.join().ok().flatten(),
-            )
+            let gw_rtt = cached_gw.as_deref().and_then(probe::ping_once);
+            (gw_rtt, wan_handle.join().ok().flatten())
         };
 
         {
@@ -393,10 +391,12 @@ fn command_loop(
                 let sg2 = Arc::clone(&storage);
                 let rf2 = Arc::clone(&rf_guard);
                 thread::spawn(move || {
-                    do_system_audit(&st2, &wk2);
-                    do_dns_benchmark(&st2, &wk2);
-                    do_wifi_scan(&st2, &wk2, &rf2);
-                    run_domain_probes(&st2, &wk2, &sg2);
+                    thread::scope(|s| {
+                        s.spawn(|| do_system_audit(&st2, &wk2));
+                        s.spawn(|| do_dns_benchmark(&st2, &wk2));
+                        s.spawn(|| do_wifi_scan(&st2, &wk2, &rf2));
+                        s.spawn(|| run_domain_probes(&st2, &wk2, &sg2));
+                    });
                 });
             }
             WorkerCommand::ScanWifiSpectrum => {
@@ -562,15 +562,12 @@ fn do_wifi_scan(
 }
 
 fn do_system_audit(state: &Arc<Mutex<TelemetryState>>, waker: &Arc<Mutex<Option<WakeFn>>>) {
-    let (gw_ip, interfaces) = {
+    let (cached_gw, interfaces) = {
         let st = state.lock().unwrap();
-        (
-            st.gateway_ip
-                .clone()
-                .or_else(system::detect_default_gateway),
-            st.interfaces.clone(),
-        )
+        (st.gateway_ip.clone(), st.interfaces.clone())
     };
+    // Perform external gateway discovery outside the state mutex.
+    let gw_ip = cached_gw.or_else(system::detect_default_gateway);
     let router = system::audit_router(gw_ip.as_deref());
     let proxy = system::audit_proxy_and_system(&interfaces);
 
@@ -610,7 +607,7 @@ fn do_burst_30(
     waker: &Arc<Mutex<Option<WakeFn>>>,
     storage: &Arc<Storage>,
 ) {
-    let gw = {
+    let cached_gw = {
         let mut st = state.lock().unwrap();
         if st.burst_running {
             return;
@@ -618,11 +615,11 @@ fn do_burst_30(
         st.burst_running = true;
         st.status_banner = Some("正在执行 30 包 × 0.2s 纯净网关复测…".into());
         st.revision += 1;
-        st.gateway_ip
-            .clone()
-            .or_else(system::detect_default_gateway)
+        st.gateway_ip.clone()
     };
     notify_ui(waker);
+
+    let gw = cached_gw.or_else(system::detect_default_gateway);
 
     let Some(gw_ip) = gw else {
         let mut st = state.lock().unwrap();

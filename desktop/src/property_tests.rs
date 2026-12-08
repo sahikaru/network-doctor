@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use chrono::Local;
 
-use crate::collectors::probe::parse_ping_rtt_ms;
+use crate::collectors::probe::{icmp_checksum, parse_ping_rtt_ms};
 use crate::collectors::system::{
     normalize_mac, parse_windows_dns_servers, parse_windows_proxy_reg,
 };
@@ -457,5 +457,50 @@ fn prop_storage_data_dir_never_writes_to_readonly_root_bundle_cwd() {
             PathBuf::from("/data"),
             "app bundle launched with cwd='/' must never fall back to /data"
         );
+    }
+}
+
+#[test]
+fn prop_icmp_checksum_rfc1071_verification() {
+    let mut rng = Rng::from_env(0x1C3F_0005);
+
+    for case in 0..1000 {
+        let len = 8 + rng.gen_range_usize(120);
+        let mut pkt = vec![0u8; len];
+        for b in &mut pkt {
+            *b = (rng.next_u64() & 0xFF) as u8;
+        }
+        pkt[2] = 0;
+        pkt[3] = 0;
+        let csum = icmp_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+        assert_eq!(
+            icmp_checksum(&pkt),
+            0,
+            "case {case}: RFC 1071 checksum verification failed for len={len}"
+        );
+    }
+}
+
+#[test]
+fn prop_ping_stats_handles_both_stack_and_heap_windows() {
+    let mut rng = Rng::from_env(0x57AC_0006);
+    let now = Local::now();
+
+    for len in [1usize, 30, 64, 65, 128] {
+        let mut q = VecDeque::with_capacity(len);
+        for seq in 0..len {
+            q.push_back(PingSample {
+                seq: seq as u64,
+                timestamp: now,
+                rtt_ms: rng.gen_adversarial_rtt(),
+            });
+        }
+        let stats = compute_ping_stats(&q);
+        assert_eq!(stats.count, len);
+        assert!((0.0..=100.0).contains(&stats.loss_pct));
+        if let (Some(min), Some(avg), Some(max)) = (stats.min_ms, stats.avg_ms, stats.max_ms) {
+            assert!(min <= avg && avg <= max);
+        }
     }
 }

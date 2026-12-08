@@ -1,5 +1,9 @@
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -9,7 +13,288 @@ use crate::model::{
     ProxyAudit, Severity,
 };
 
+#[cfg(target_os = "macos")]
+static ICMP_SEQ: AtomicU16 = AtomicU16::new(1);
+
+/// Compute RFC 1071 16-bit one's complement Internet checksum.
+#[allow(dead_code)]
+pub(crate) fn icmp_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    if let Some(&rem) = chunks.remainder().first() {
+        sum += (rem as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn resolve_ipv4(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    (host, 0u16)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|sa| match sa.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+}
+
+/// Unprivileged native ICMP echo on macOS via `SOCK_DGRAM` + `IPPROTO_ICMP`.
+/// Eliminates per-second `fork/exec` of `/sbin/ping` (>100x lower CPU overhead).
+#[cfg(target_os = "macos")]
+fn native_icmp_ping(host: &str, timeout_ms: u64) -> Option<f64> {
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_ICMP: i32 = 1;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDTIMEO: i32 = 0x1005;
+    const SO_RCVTIMEO: i32 = 0x1006;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_len: u8,
+        sin_family: u8,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct TimeVal {
+        tv_sec: i64,
+        tv_usec: i32,
+        _pad: i32,
+    }
+
+    unsafe extern "C" {
+        fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *const core::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+        fn sendto(
+            fd: i32,
+            buf: *const core::ffi::c_void,
+            len: usize,
+            flags: i32,
+            addr: *const SockAddrIn,
+            addrlen: u32,
+        ) -> isize;
+        fn recvfrom(
+            fd: i32,
+            buf: *mut core::ffi::c_void,
+            len: usize,
+            flags: i32,
+            addr: *mut SockAddrIn,
+            addrlen: *mut u32,
+        ) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    struct FdGuard(i32);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = close(self.0);
+            }
+        }
+    }
+
+    let ip = resolve_ipv4(host)?;
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP) };
+    if fd < 0 {
+        return None;
+    }
+    let _guard = FdGuard(fd);
+
+    let tv = TimeVal {
+        tv_sec: (timeout_ms / 1000) as i64,
+        tv_usec: ((timeout_ms % 1000) * 1000) as i32,
+        _pad: 0,
+    };
+    unsafe {
+        let tv_ptr = (&tv as *const TimeVal).cast::<core::ffi::c_void>();
+        let tv_len = core::mem::size_of::<TimeVal>() as u32;
+        let _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv_ptr, tv_len);
+        let _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tv_ptr, tv_len);
+    }
+
+    let seq = ICMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = (std::process::id() & 0xFFFF) as u16;
+    let mut pkt = [0u8; 16];
+    pkt[0] = 8; // ICMP Echo Request
+    pkt[1] = 0;
+    pkt[4..6].copy_from_slice(&id.to_be_bytes());
+    pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+    pkt[8..16].copy_from_slice(b"NETDOC01");
+    let csum = icmp_checksum(&pkt);
+    pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+
+    let dest = SockAddrIn {
+        sin_len: core::mem::size_of::<SockAddrIn>() as u8,
+        sin_family: AF_INET as u8,
+        sin_port: 0,
+        sin_addr: u32::from_ne_bytes(ip.octets()),
+        sin_zero: [0; 8],
+    };
+
+    let start = Instant::now();
+    let sent = unsafe {
+        sendto(
+            fd,
+            pkt.as_ptr().cast::<core::ffi::c_void>(),
+            pkt.len(),
+            0,
+            &dest,
+            core::mem::size_of::<SockAddrIn>() as u32,
+        )
+    };
+    if sent < 0 {
+        return None;
+    }
+
+    let deadline = Duration::from_millis(timeout_ms);
+    let mut buf = [0u8; 256];
+    while start.elapsed() < deadline {
+        let mut from = SockAddrIn {
+            sin_len: 0,
+            sin_family: 0,
+            sin_port: 0,
+            sin_addr: 0,
+            sin_zero: [0; 8],
+        };
+        let mut from_len = core::mem::size_of::<SockAddrIn>() as u32;
+        let n = unsafe {
+            recvfrom(
+                fd,
+                buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                buf.len(),
+                0,
+                &mut from,
+                &mut from_len,
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        let n = n as usize;
+        // macOS SOCK_DGRAM ICMP replies include the leading IPv4 header.
+        let offset = if n >= 20 && (buf[0] >> 4) == 4 {
+            ((buf[0] & 0x0F) as usize) * 4
+        } else {
+            0
+        };
+        if n >= offset + 8 {
+            let icmp = &buf[offset..n];
+            let reply_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+            if icmp[0] == 0 && icmp[1] == 0 && reply_seq == seq {
+                return Some(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+    None
+}
+
+/// Unprivileged native ICMP echo on Windows via `iphlpapi.dll` (`IcmpSendEcho`).
+#[cfg(target_os = "windows")]
+fn native_icmp_ping(host: &str, timeout_ms: u64) -> Option<f64> {
+    #[repr(C)]
+    struct IcmpEchoReply {
+        address: u32,
+        status: u32,
+        round_trip_time: u32,
+        data_size: u16,
+        reserved: u16,
+        data: *mut core::ffi::c_void,
+        options_ttl: u8,
+        options_tos: u8,
+        options_flags: u8,
+        options_size: u8,
+        #[cfg(target_pointer_width = "64")]
+        _options_pad: u32,
+        options_data: *mut u8,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn IcmpCreateFile() -> isize;
+        fn IcmpCloseHandle(icmp_handle: isize) -> i32;
+        fn IcmpSendEcho(
+            icmp_handle: isize,
+            destination_address: u32,
+            request_data: *const core::ffi::c_void,
+            request_size: u16,
+            request_options: *const core::ffi::c_void,
+            reply_buffer: *mut core::ffi::c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+    }
+
+    struct IcmpHandleGuard(isize);
+    impl Drop for IcmpHandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = IcmpCloseHandle(self.0);
+            }
+        }
+    }
+
+    let ip = resolve_ipv4(host)?;
+    let handle = unsafe { IcmpCreateFile() };
+    if handle == -1 || handle == 0 {
+        return None;
+    }
+    let _guard = IcmpHandleGuard(handle);
+
+    let payload = b"NETDOC-ICMP-PING";
+    // 8-byte aligned 256-byte buffer matching IcmpEchoReply alignment requirements.
+    let mut reply_buf = [0u64; 32];
+    let reply_bytes = core::mem::size_of_val(&reply_buf) as u32;
+    let dest_addr = u32::from_ne_bytes(ip.octets());
+    let start = Instant::now();
+    let count = unsafe {
+        IcmpSendEcho(
+            handle,
+            dest_addr,
+            payload.as_ptr().cast::<core::ffi::c_void>(),
+            payload.len() as u16,
+            core::ptr::null(),
+            reply_buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+            reply_bytes,
+            timeout_ms as u32,
+        )
+    };
+    if count > 0 {
+        let reply = unsafe { core::ptr::read(reply_buf.as_ptr().cast::<IcmpEchoReply>()) };
+        if reply.status == 0 {
+            return Some(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn native_icmp_ping(_host: &str, _timeout_ms: u64) -> Option<f64> {
+    None
+}
+
 pub fn ping_once(host: &str) -> Option<f64> {
+    // Fast path: native unprivileged ICMP (zero subprocess spawning).
+    if let Some(ms) = native_icmp_ping(host, 900) {
+        return Some(ms);
+    }
+
     #[cfg(target_os = "macos")]
     let args = ["-n", "-c", "1", "-W", "900", host];
     #[cfg(target_os = "windows")]
@@ -78,6 +363,16 @@ fn tcp_connect_ms(addr: SocketAddr, timeout: Duration) -> Option<f64> {
 }
 
 fn build_agent(proxy_url: Option<&str>, timeout_secs: u64) -> ureq::Agent {
+    static POOL: OnceLock<Mutex<HashMap<(Option<String>, u64), ureq::Agent>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (proxy_url.map(str::to_string), timeout_secs);
+
+    if let Ok(guard) = pool.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(timeout_secs.min(5)))
         .timeout_read(Duration::from_secs(timeout_secs))
@@ -89,7 +384,15 @@ fn build_agent(proxy_url: Option<&str>, timeout_secs: u64) -> ureq::Agent {
     {
         builder = builder.proxy(proxy);
     }
-    builder.build()
+    let agent = builder.build();
+
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, agent.clone());
+    }
+    agent
 }
 
 pub fn active_proxy_url(audit: &ProxyAudit) -> Option<String> {

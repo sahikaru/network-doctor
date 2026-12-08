@@ -34,15 +34,7 @@ pub(crate) fn compute_isp_delta(wan_avg: Option<f64>, gw_avg: Option<f64>) -> Op
     }
 }
 
-pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
-    if samples.is_empty() {
-        return PingStats::default();
-    }
-    let total = samples.len();
-    let mut ok: Vec<f64> = samples
-        .iter()
-        .filter_map(|s| sanitize_ms(s.rtt_ms))
-        .collect();
+fn finalize_ping_stats(ok: &mut [f64], total: usize) -> PingStats {
     let loss_pct = ((total - ok.len()) as f64 / total as f64) * 100.0;
     if ok.is_empty() {
         return PingStats {
@@ -64,7 +56,7 @@ pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
     // Total order over finite non-negative f64 values prevents NaN comparator UB.
     ok.sort_by(f64::total_cmp);
     let min = ok[0];
-    let max = *ok.last().unwrap_or(&min);
+    let max = ok[ok.len() - 1];
     let p95_idx = ((ok.len() as f64 * 0.95).ceil() as usize)
         .saturating_sub(1)
         .min(ok.len() - 1);
@@ -79,6 +71,33 @@ pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
         loss_pct,
         count: total,
     }
+}
+
+pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
+    const STACK_CAP: usize = 64;
+    if samples.is_empty() {
+        return PingStats::default();
+    }
+    let total = samples.len();
+
+    // Zero-allocation stack path for normal 30-sample realtime windows.
+    if total <= STACK_CAP {
+        let mut stack_buf = [0.0f64; STACK_CAP];
+        let mut len = 0usize;
+        for s in samples {
+            if let Some(ms) = sanitize_ms(s.rtt_ms) {
+                stack_buf[len] = ms;
+                len += 1;
+            }
+        }
+        return finalize_ping_stats(&mut stack_buf[..len], total);
+    }
+
+    let mut ok: Vec<f64> = samples
+        .iter()
+        .filter_map(|s| sanitize_ms(s.rtt_ms))
+        .collect();
+    finalize_ping_stats(&mut ok, total)
 }
 
 pub fn recommend_5g_channel(aps: &[NearbyAp], router: &mut RouterInfo) {
