@@ -17,7 +17,15 @@ pub fn ping_once(host: &str) -> Option<f64> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let args = ["-n", "-c", "1", "-W", "1", host];
 
-    if let Ok(out) = Command::new("ping").args(args).output()
+    let mut cmd = Command::new("ping");
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    if let Ok(out) = cmd.output()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);

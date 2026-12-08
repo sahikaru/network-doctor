@@ -1,12 +1,35 @@
 # Network Doctor
 
-> 一款专为 **macOS** 打造的本地实时家庭 Wi-Fi 深度诊断、路由器调优向导与 **24 小时关键域名监控** Web 面板。
-> 零第三方依赖 · 100% 本地运行 · 隐私零上传。
+> 一款专为 **macOS & Windows** 打造的本地实时家庭 Wi-Fi 深度诊断、路由器调优向导与 **24 小时关键域名监控**工具（提供 **Rust 原生桌面客户端** 与 **零依赖 Web 面板** 双形态）。
+> 100% 本地运行 · 隐私零上传。
 
-![Platform](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon%20%2F%20Intel)-black?logo=apple)
-![Python](https://img.shields.io/badge/Python-3.9%2B%20(Stdlib%20Only)-3776AB?logo=python&logoColor=white)
-![Swift](https://img.shields.io/badge/Scanner-CoreWLAN%20(Swift)-F05138?logo=swift&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-black?logo=apple)
+![Desktop](https://img.shields.io/badge/Desktop-Rust%20%2B%20GPUI%20Kit-DEA584?logo=rust&logoColor=white)
+![Python](https://img.shields.io/badge/Web%20Edition-Python%203.9%2B%20(Stdlib%20Only)-3776AB?logo=python&logoColor=white)
+![Swift](https://img.shields.io/badge/Scanner-CoreWLAN%20%7C%20netsh%20WLAN-F05138?logo=swift&logoColor=white)
 ![Storage](https://img.shields.io/badge/History-SQLite%20WAL%2024h-003B57?logo=sqlite&logoColor=white)
+
+## 桌面客户端一键下载（Rust 原生客户端）
+
+无需安装 Python 或任何运行环境，下载即可运行，原生支持系统托盘、GPU 矢量频谱图、Wi-Fi 诊断与 24h 域名监控（每次提交自动构建更新）：
+
+[![Download macOS Apple Silicon](https://img.shields.io/badge/Download-macOS%20Apple%20Silicon%20(M1--M4)%20.dmg-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-macos-arm64.dmg)
+[![Download macOS Intel](https://img.shields.io/badge/Download-macOS%20Intel%20(x86__64)%20.dmg-333333?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-macos-x86_64.dmg)
+[![Download Windows x64](https://img.shields.io/badge/Download-Windows%20x64%20.zip-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-windows-x86_64.zip)
+[![All Releases](https://img.shields.io/badge/Releases-全部版本与更新日志-2EA44F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/sahikaru/network-doctor/releases)
+
+| 平台 | 直链下载（最新自动构建） | 说明 |
+| :--- | :--- | :--- |
+| **macOS Apple Silicon (M1–M4)** | [Network-Doctor-nightly-macos-arm64.dmg](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-macos-arm64.dmg)（[`.zip`](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-macos-arm64.zip)） | 原生 CoreWLAN 扫描 · 约 4 MB |
+| **macOS Intel (x86_64)** | [Network-Doctor-nightly-macos-x86_64.dmg](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-macos-x86_64.dmg)（[`.zip`](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-macos-x86_64.zip)） | 原生 CoreWLAN 扫描 |
+| **Windows x64** | [Network-Doctor-nightly-windows-x86_64.zip](https://github.com/sahikaru/network-doctor/releases/download/nightly/Network-Doctor-nightly-windows-x86_64.zip) | 原生 `netsh wlan` 频谱 · 绿色解压即用 |
+| **校验文件 / 正式版** | [SHA256SUMS.txt](https://github.com/sahikaru/network-doctor/releases/download/nightly/SHA256SUMS.txt) · [全部 Releases](https://github.com/sahikaru/network-doctor/releases) | 含完整 Release Notes |
+
+> **macOS 首次打开提示**：安装包当前使用 ad-hoc 签名，若拖入「应用程序」后首次打开提示“已损坏”或“无法验证开发者”，在终端执行一行即可正常打开：
+> ```bash
+> xattr -cr "/Applications/Network Doctor.app"
+> ```
+> 桌面端源码与本地构建说明见 [`desktop/README.md`](desktop/README.md)。
 
 ---
 
@@ -170,7 +193,13 @@ flowchart LR
 
 ```text
 network-doctor/
-├── start.sh                 # 一键编译原生扫描器并启动本地服务
+├── .github/workflows/       # GitHub Actions CI (fmt/clippy/test) 与自动编译发版 Release 工作流
+├── desktop/                 # 纯 Rust + GPUI Kit 跨平台桌面客户端源码 (macOS & Windows)
+│   ├── packaging/macos/     # Info.plist 模板与纯 Python Retina AppIcon.icns 生成器
+│   └── src/                 # CoreWLAN / netsh WLAN 采集、诊断引擎、托盘与 GPU 矢量图表
+├── scripts/
+│   └── package-macos.sh     # macOS .app / .dmg / .zip 自动化打包脚本
+├── start.sh                 # Web 版一键编译原生扫描器并启动本地服务
 ├── server.py                # 零依赖多线程 HTTP / SSE 实时采集服务
 ├── diagnostics.py           # 路由器 OUI 识别、DNS 测速、本机体检、健康分与域名探测
 ├── claude_diag.py           # Claude Code 10 域名探测、IP 纯净度、Clash 规则审计与 AI TODO 生成

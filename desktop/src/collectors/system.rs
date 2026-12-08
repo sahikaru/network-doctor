@@ -107,6 +107,16 @@ impl InterfaceCollector {
     }
 }
 
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 pub fn detect_default_gateway() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -160,7 +170,7 @@ pub fn detect_default_gateway() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("route").args(["print", "0.0.0.0"]).output()
+        if let Ok(out) = hidden_command("route").args(["print", "0.0.0.0"]).output()
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -249,7 +259,7 @@ pub fn audit_router(gateway_ip: Option<&str>) -> RouterInfo {
     #[cfg(not(target_os = "windows"))]
     let arp_args = ["-an"];
 
-    if let Ok(out) = Command::new("arp").args(arp_args).output()
+    if let Ok(out) = hidden_command("arp").args(arp_args).output()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -455,7 +465,107 @@ pub fn audit_proxy_and_system(interfaces: &[InterfaceStats]) -> ProxyAudit {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = hidden_command("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_windows_proxy_reg(&text, &mut audit);
+        }
+
+        if let Ok(out) = hidden_command("netsh")
+            .args(["interface", "ipv4", "show", "dnsservers"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for ip in parse_windows_dns_servers(&text) {
+                if !audit.system_dns.contains(&ip) && audit.system_dns.len() < 6 {
+                    audit.system_dns.push(ip);
+                }
+            }
+        }
+    }
+
     audit
+}
+
+#[allow(dead_code)]
+fn parse_windows_proxy_reg(text: &str, audit: &mut ProxyAudit) {
+    let mut enabled = false;
+    let mut server = String::new();
+
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        match cols[0] {
+            "ProxyEnable" => {
+                let v = cols[2].trim().to_ascii_lowercase();
+                enabled = v == "0x1" || v == "1";
+            }
+            "ProxyServer" => {
+                server = cols[2..].join(" ").trim().to_string();
+            }
+            _ => {}
+        }
+    }
+
+    if !enabled || server.is_empty() {
+        return;
+    }
+
+    if server.contains('=') {
+        for part in server.split(';') {
+            if let Some((proto, addr)) = part.trim().split_once('=') {
+                let addr = addr.trim();
+                if addr.is_empty() {
+                    continue;
+                }
+                match proto.trim().to_ascii_lowercase().as_str() {
+                    "http" => audit.http_proxy = Some(format!("http://{addr}")),
+                    "https" => audit.https_proxy = Some(format!("http://{addr}")),
+                    "socks" => audit.socks_proxy = Some(format!("socks5://{addr}")),
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        let url = if server.contains("://") {
+            server
+        } else {
+            format!("http://{server}")
+        };
+        audit.http_proxy = Some(url.clone());
+        audit.https_proxy = Some(url);
+    }
+}
+
+#[allow(dead_code)]
+fn parse_windows_dns_servers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        for token in line.split_whitespace() {
+            let cleaned = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if let Ok(IpAddr::V4(v4)) = cleaned.parse::<IpAddr>()
+                && !v4.is_loopback()
+                && !v4.is_unspecified()
+            {
+                let ip = v4.to_string();
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn build_dns_query(domain: &str, tx_id: u16) -> Vec<u8> {
@@ -536,4 +646,46 @@ pub fn run_dns_benchmarks(system_dns: &[String]) -> Vec<DnsBenchmark> {
         (None, None) => std::cmp::Ordering::Equal,
     });
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_windows_proxy_single_and_multi_protocol() {
+        let single = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ       127.0.0.1:7890
+"#;
+        let mut audit = ProxyAudit::default();
+        parse_windows_proxy_reg(single, &mut audit);
+        assert_eq!(audit.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(audit.https_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+
+        let multi = r#"
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ       http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891
+"#;
+        let mut audit2 = ProxyAudit::default();
+        parse_windows_proxy_reg(multi, &mut audit2);
+        assert_eq!(audit2.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            audit2.socks_proxy.as_deref(),
+            Some("socks5://127.0.0.1:7891")
+        );
+    }
+
+    #[test]
+    fn parse_windows_dns_servers_extracts_ipv4() {
+        let sample = r#"
+Configuration for interface "Wi-Fi"
+    DNS servers configured through DHCP:  223.5.5.5
+                                          119.29.29.29
+    Register with which suffix:           Primary only
+"#;
+        let dns = parse_windows_dns_servers(sample);
+        assert_eq!(dns, vec!["223.5.5.5", "119.29.29.29"]);
+    }
 }

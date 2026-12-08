@@ -57,9 +57,8 @@ jobs:
         run: bash -n scripts/package-macos.sh
 
   check-windows:
-    name: Check & Test (Windows Experimental)
+    name: Check & Test (Windows)
     runs-on: windows-latest
-    continue-on-error: true
     defaults:
       run:
         working-directory: desktop
@@ -69,11 +68,16 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets
 
       - name: Run unit tests
         run: cargo test --locked
