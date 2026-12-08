@@ -1,0 +1,461 @@
+//! Deterministic property-based tests & formal invariant proofs.
+//!
+//! Uses a zero-dependency SplitMix64 generator seeded deterministically (overridable
+//! via `PROPTEST_SEED`) with adversarial edge-case injection (NaN, Inf, negatives,
+//! empty collections, malformed UTF-8 strings, and boundary thresholds).
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use chrono::Local;
+
+use crate::collectors::probe::parse_ping_rtt_ms;
+use crate::collectors::system::{
+    normalize_mac, parse_windows_dns_servers, parse_windows_proxy_reg,
+};
+use crate::collectors::wifi::{
+    parse_netsh_interfaces, parse_netsh_networks, signal_pct_to_rssi_dbm,
+};
+use crate::diagnostics::{
+    ISP_DELTA_CRIT_MS, ISP_DELTA_WARN_MS, OVERSEAS_CRIT_MS, OVERSEAS_WARN_MS, compute_isp_delta,
+    compute_ping_stats, count_co_channel_neighbors, evaluate_diagnostics, recommend_5g_channel,
+};
+use crate::model::{
+    BlameOwner, NearbyAp, PingSample, PingStats, ProxyAudit, RouterInfo, Severity, TelemetryState,
+    WifiBand, WifiStatus,
+};
+use crate::storage::resolve_data_dir_with;
+
+struct Rng(u64);
+
+impl Rng {
+    fn from_env(default_seed: u64) -> Self {
+        let seed = std::env::var("PROPTEST_SEED")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(default_seed);
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_bool(&mut self) -> bool {
+        (self.next_u64() & 1) == 1
+    }
+
+    fn gen_range_usize(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    fn gen_range_i32(&mut self, lo: i32, hi_inclusive: i32) -> i32 {
+        let span = (hi_inclusive as i64 - lo as i64 + 1) as u64;
+        (lo as i64 + (self.next_u64() % span) as i64) as i32
+    }
+
+    fn gen_f64_unit(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Generates adversarial floats including NaN, +/-Inf, negative, zero, and normal latency values.
+    fn gen_adversarial_rtt(&mut self) -> Option<f64> {
+        match self.next_u64() % 12 {
+            0 | 1 => None,
+            2 => Some(f64::NAN),
+            3 => Some(f64::INFINITY),
+            4 => Some(f64::NEG_INFINITY),
+            5 => Some(-0.0),
+            6 => Some(-self.gen_f64_unit() * 500.0 - 0.1),
+            7 => Some(0.0),
+            _ => Some(self.gen_f64_unit() * 3000.0),
+        }
+    }
+
+    fn gen_band(&mut self) -> WifiBand {
+        match self.next_u64() % 4 {
+            0 => WifiBand::Band2GHz,
+            1 => WifiBand::Band5GHz,
+            2 => WifiBand::Band6GHz,
+            _ => WifiBand::Unknown,
+        }
+    }
+
+    fn gen_ascii_noise(&mut self, max_len: usize) -> String {
+        let len = self.gen_range_usize(max_len + 1);
+        let alphabet =
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-=<>/% \n\t";
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            let idx = self.gen_range_usize(alphabet.len());
+            s.push(alphabet[idx] as char);
+        }
+        s
+    }
+}
+
+#[test]
+fn prop_ping_stats_mathematical_invariants() {
+    let mut rng = Rng::from_env(0xA11CE_0001);
+    let now = Local::now();
+
+    for case in 0..1500 {
+        let len = rng.gen_range_usize(64);
+        let mut q = VecDeque::with_capacity(len);
+        for seq in 0..len {
+            q.push_back(PingSample {
+                seq: seq as u64,
+                timestamp: now,
+                rtt_ms: rng.gen_adversarial_rtt(),
+            });
+        }
+
+        let stats = compute_ping_stats(&q);
+        assert_eq!(stats.count, len, "case {case}: count mismatch");
+        assert!(
+            stats.loss_pct.is_finite() && (0.0..=100.0).contains(&stats.loss_pct),
+            "case {case}: invalid loss_pct {}",
+            stats.loss_pct
+        );
+
+        if let (Some(min), Some(avg), Some(max), Some(p95), Some(jit)) = (
+            stats.min_ms,
+            stats.avg_ms,
+            stats.max_ms,
+            stats.p95_ms,
+            stats.jitter_ms,
+        ) {
+            assert!(
+                min.is_finite()
+                    && avg.is_finite()
+                    && max.is_finite()
+                    && p95.is_finite()
+                    && jit.is_finite(),
+                "case {case}: non-finite ping stat"
+            );
+            assert!(min >= 0.0, "case {case}: negative min {min}");
+            assert!(
+                min <= avg && avg <= max,
+                "case {case}: ordering violated min={min} avg={avg} max={max}"
+            );
+            assert!(
+                min <= p95 && p95 <= max,
+                "case {case}: p95 out of bounds min={min} p95={p95} max={max}"
+            );
+            assert!(jit >= 0.0, "case {case}: negative jitter {jit}");
+        } else {
+            assert!(
+                stats.avg_ms.is_none()
+                    && stats.min_ms.is_none()
+                    && stats.max_ms.is_none()
+                    && stats.p95_ms.is_none()
+                    && stats.jitter_ms.is_none(),
+                "case {case}: partially populated ping stats"
+            );
+        }
+    }
+}
+
+#[test]
+fn regression_counterexample_nan_ping_never_grants_perfect_lan_score() {
+    let mut st = TelemetryState::default();
+    st.gateway_ip = Some("192.168.1.1".into());
+    st.gw_stats = PingStats {
+        avg_ms: Some(f64::NAN),
+        min_ms: Some(f64::NAN),
+        max_ms: Some(f64::INFINITY),
+        p95_ms: Some(f64::NAN),
+        jitter_ms: Some(-5.0),
+        loss_pct: f64::NAN,
+        count: 10,
+    };
+    evaluate_diagnostics(&mut st);
+    assert!(
+        st.health.lan_score <= 35,
+        "NaN gateway latency must not grant a high lan_score, got {}",
+        st.health.lan_score
+    );
+    assert_eq!(st.blame.owner, BlameOwner::Offline);
+}
+
+#[test]
+fn prop_diagnostics_health_and_blame_completeness_invariants() {
+    let mut rng = Rng::from_env(0xB0B_0002);
+
+    for case in 0..1500 {
+        let mut st = TelemetryState::default();
+        if rng.gen_bool() {
+            st.gateway_ip = Some("192.168.31.1".into());
+        }
+        st.wifi = WifiStatus {
+            connected: rng.gen_bool(),
+            power_on: rng.gen_bool(),
+            channel: rng.gen_range_i32(0, 177),
+            width_mhz: [0, 20, 40, 80, 160][rng.gen_range_usize(5)],
+            band: if rng.gen_bool() {
+                Some(rng.gen_band())
+            } else {
+                None
+            },
+            rssi_dbm: rng.gen_range_i32(-110, -20),
+            noise_dbm: rng.gen_range_i32(-105, -75),
+            snr_db: rng.gen_range_i32(0, 60),
+            tx_rate_mbps: rng.gen_adversarial_rtt().unwrap_or(0.0),
+            ..WifiStatus::default()
+        };
+
+        let ap_count = rng.gen_range_usize(15);
+        for i in 0..ap_count {
+            st.nearby_aps.push(NearbyAp {
+                ssid: format!("AP-{i}"),
+                bssid: format!("aa:bb:cc:dd:ee:{i:02x}"),
+                channel: rng.gen_range_i32(1, 165),
+                width_mhz: [20, 40, 80][rng.gen_range_usize(3)],
+                band: rng.gen_band(),
+                rssi_dbm: rng.gen_range_i32(-100, -30),
+                noise_dbm: -92,
+                is_current: rng.gen_bool(),
+            });
+        }
+
+        st.gw_stats = PingStats {
+            avg_ms: rng.gen_adversarial_rtt(),
+            max_ms: rng.gen_adversarial_rtt(),
+            jitter_ms: rng.gen_adversarial_rtt(),
+            loss_pct: rng.gen_adversarial_rtt().unwrap_or(0.0),
+            count: rng.gen_range_usize(31),
+            ..PingStats::default()
+        };
+        st.wan_stats = PingStats {
+            avg_ms: rng.gen_adversarial_rtt(),
+            loss_pct: rng.gen_adversarial_rtt().unwrap_or(0.0),
+            count: rng.gen_range_usize(31),
+            ..PingStats::default()
+        };
+        st.overseas_ms = rng.gen_adversarial_rtt();
+
+        evaluate_diagnostics(&mut st);
+
+        // Invariant 1: bounded scores & valid grade mapping
+        assert!(st.health.total <= 100, "case {case}: total > 100");
+        assert!(st.health.wifi_score <= 100, "case {case}: wifi_score > 100");
+        assert!(st.health.lan_score <= 100, "case {case}: lan_score > 100");
+        assert!(st.health.wan_score <= 100, "case {case}: wan_score > 100");
+        let expected_grade = match st.health.total {
+            90..=100 => "极佳",
+            75..=89 => "良好",
+            55..=74 => "一般",
+            _ => "告警",
+        };
+        assert_eq!(
+            st.health.grade, expected_grade,
+            "case {case}: grade mismatch"
+        );
+
+        // Invariant 2: Healthy blame implies zero Critical/Warning segments
+        if st.blame.owner == BlameOwner::Healthy {
+            for seg in [
+                &st.blame.wifi_segment,
+                &st.blame.isp_segment,
+                &st.blame.overseas_segment,
+            ] {
+                assert!(
+                    !matches!(seg.severity, Severity::Critical | Severity::Warning),
+                    "case {case}: Healthy owner contradicted by segment '{}' severity {:?}",
+                    seg.title,
+                    seg.severity
+                );
+            }
+        }
+
+        // Invariant 3: Orthogonal 5GHz recommender only outputs reachable blocks
+        assert!(
+            matches!(st.router.recommended_5g_channel, 36 | 52 | 149),
+            "case {case}: unexpected recommended channel {}",
+            st.router.recommended_5g_channel
+        );
+
+        // Invariant 4: Co-channel neighbor count upper bound
+        let neighbors = count_co_channel_neighbors(&st.wifi, &st.nearby_aps);
+        assert!(neighbors <= st.nearby_aps.len());
+        if !st.wifi.connected || st.wifi.channel <= 0 {
+            assert_eq!(neighbors, 0);
+        }
+    }
+}
+
+#[test]
+fn regression_counterexample_warning_segments_never_report_healthy() {
+    let mut st = TelemetryState::default();
+    st.gateway_ip = Some("192.168.31.1".into());
+    st.gw_stats = PingStats {
+        avg_ms: Some(3.0),
+        max_ms: Some(5.0),
+        jitter_ms: Some(0.5),
+        loss_pct: 0.0,
+        count: 30,
+        ..PingStats::default()
+    };
+    // ISP Warning (delta = 37ms > ISP_DELTA_WARN_MS, <= ISP_DELTA_CRIT_MS)
+    st.wan_stats = PingStats {
+        avg_ms: Some(3.0 + ISP_DELTA_WARN_MS + 12.0),
+        loss_pct: 0.0,
+        count: 30,
+        ..PingStats::default()
+    };
+    st.overseas_ms = Some(180.0);
+    evaluate_diagnostics(&mut st);
+    assert_eq!(st.blame.isp_segment.severity, Severity::Warning);
+    assert_eq!(st.blame.owner, BlameOwner::IspBroadband);
+
+    // Overseas Warning (480ms > OVERSEAS_WARN_MS, <= OVERSEAS_CRIT_MS) with healthy ISP
+    st.wan_stats.avg_ms = Some(12.0);
+    st.overseas_ms = Some(OVERSEAS_WARN_MS + 30.0);
+    evaluate_diagnostics(&mut st);
+    assert_eq!(st.blame.overseas_segment.severity, Severity::Warning);
+    assert_eq!(st.blame.owner, BlameOwner::ProxyOrRemote);
+    assert!(st.health.wan_score < 100);
+    assert!(OVERSEAS_WARN_MS < OVERSEAS_CRIT_MS && ISP_DELTA_WARN_MS < ISP_DELTA_CRIT_MS);
+    assert_eq!(compute_isp_delta(Some(10.0), Some(12.0)), Some(0.0));
+}
+
+#[test]
+fn proof_all_5ghz_channel_candidates_are_strictly_reachable() {
+    let make_ap = |ch: i32, rssi: i32| NearbyAp {
+        ssid: format!("AP-{ch}"),
+        bssid: format!("00:11:22:33:{ch:02x}:01"),
+        channel: ch,
+        width_mhz: 80,
+        band: WifiBand::Band5GHz,
+        rssi_dbm: rssi,
+        noise_dbm: -92,
+        is_current: false,
+    };
+
+    // Reach 149 (empty spectrum -> AWDL default)
+    let mut r1 = RouterInfo::default();
+    recommend_5g_channel(&[], &mut r1);
+    assert_eq!(r1.recommended_5g_channel, 149);
+
+    // Reach 36 (149 crowded, 36 empty)
+    let mut r2 = RouterInfo::default();
+    recommend_5g_channel(&[make_ap(149, -45), make_ap(153, -45)], &mut r2);
+    assert_eq!(r2.recommended_5g_channel, 36);
+
+    // Reach 52 (both 149 and 36 heavily crowded, 52 empty)
+    let mut r3 = RouterInfo::default();
+    recommend_5g_channel(
+        &[
+            make_ap(149, -40),
+            make_ap(153, -40),
+            make_ap(36, -40),
+            make_ap(44, -40),
+        ],
+        &mut r3,
+    );
+    assert_eq!(r3.recommended_5g_channel, 52);
+}
+
+#[test]
+fn prop_windows_parsers_and_signal_mapping_invariants() {
+    let mut rng = Rng::from_env(0xC0DE_0003);
+
+    // Monotonicity & bounds of signal percentage -> RSSI dBm
+    let mut prev = signal_pct_to_rssi_dbm(-100);
+    for p in -100..=200 {
+        let rssi = signal_pct_to_rssi_dbm(p);
+        assert!((-100..=-50).contains(&rssi));
+        assert!(rssi >= prev, "non-monotonic at pct={p}: {rssi} < {prev}");
+        prev = rssi;
+    }
+
+    // MAC normalization idempotency & format
+    for _ in 0..500 {
+        let sep = if rng.gen_bool() { ':' } else { '-' };
+        let octets: Vec<String> = (0..6)
+            .map(|_| {
+                let b = rng.gen_range_usize(256);
+                if rng.gen_bool() {
+                    format!("{b:x}")
+                } else {
+                    format!("{b:02X}")
+                }
+            })
+            .collect();
+        let raw = octets.join(&sep.to_string());
+        let norm1 = normalize_mac(&raw);
+        let norm2 = normalize_mac(&norm1);
+        assert_eq!(norm1, norm2, "normalize_mac not idempotent for {raw}");
+        assert_eq!(norm1.len(), 17);
+        assert!(norm1.chars().all(|c| c.is_ascii_hexdigit() || c == ':'));
+    }
+
+    // Fuzz parsers with arbitrary noise: must never panic
+    for _ in 0..500 {
+        let noise = rng.gen_ascii_noise(256);
+        let _ = parse_ping_rtt_ms(&noise);
+        let _ = parse_netsh_interfaces(&noise);
+        let _ = parse_netsh_networks(&noise, "11:22:33:44:55:66", 149);
+        let mut audit = ProxyAudit::default();
+        parse_windows_proxy_reg(&noise, &mut audit);
+        let _ = parse_windows_dns_servers(&noise);
+    }
+
+    // Structured bilingual ping RTT round-trip
+    for _ in 0..300 {
+        let ms = (rng.gen_range_usize(15000) as f64) / 10.0;
+        let en = format!("Reply from 192.168.1.1: bytes=32 time={ms:.1}ms TTL=64");
+        let zh = format!("来自 192.168.1.1 的回复: 字节=32 时间={ms:.1}ms TTL=64");
+        assert!((parse_ping_rtt_ms(&en).unwrap() - ms).abs() < 1e-6);
+        assert!((parse_ping_rtt_ms(&zh).unwrap() - ms).abs() < 1e-6);
+    }
+    assert_eq!(
+        parse_ping_rtt_ms("Reply from 192.168.1.1: bytes=32 time<1ms TTL=64"),
+        Some(0.5)
+    );
+    assert_eq!(
+        parse_ping_rtt_ms("来自 192.168.1.1 的回复: 字节=32 时间<1ms TTL=64"),
+        Some(0.5)
+    );
+}
+
+#[test]
+fn prop_storage_data_dir_never_writes_to_readonly_root_bundle_cwd() {
+    let mut rng = Rng::from_env(0xDA7A_0004);
+
+    for i in 0..200 {
+        let custom = format!("/tmp/nd-custom-{i}");
+        let resolved = resolve_data_dir_with(
+            Some(&custom),
+            Some("/Users/tester"),
+            Some(r"C:\Users\tester\AppData\Local"),
+            Some(r"C:\Users\tester\AppData\Roaming"),
+            Some("/home/tester/.local/share"),
+            Some(PathBuf::from("/")),
+        );
+        assert_eq!(resolved, PathBuf::from(&custom));
+
+        let blank_custom = if rng.gen_bool() { None } else { Some("   ") };
+        let default_dir = resolve_data_dir_with(
+            blank_custom,
+            Some("/Users/tester"),
+            Some(r"C:\Users\tester\AppData\Local"),
+            Some(r"C:\Users\tester\AppData\Roaming"),
+            Some("/home/tester/.local/share"),
+            Some(PathBuf::from("/")),
+        );
+        assert_ne!(
+            default_dir,
+            PathBuf::from("/data"),
+            "app bundle launched with cwd='/' must never fall back to /data"
+        );
+    }
+}

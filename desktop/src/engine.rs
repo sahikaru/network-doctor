@@ -323,6 +323,9 @@ fn run_domain_probes(
 
         if overseas_cnt > 0 {
             st.overseas_ms = Some(overseas_sum / overseas_cnt as f64);
+        } else if !st.domains.is_empty() {
+            // Clear stale latency when all monitored overseas targets fail.
+            st.overseas_ms = None;
         }
         evaluate_diagnostics(&mut st);
         st.revision += 1;

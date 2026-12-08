@@ -337,7 +337,7 @@ pub fn scan_nearby_aps(current_bssid: &str, current_channel: i32) -> Vec<NearbyA
 /// Convert Windows WLAN signal quality percentage (0..=100) to estimated RSSI in dBm.
 /// Follows Microsoft's standard linear mapping: quality = 2 * (dBm + 100).
 #[allow(dead_code)]
-fn signal_pct_to_rssi_dbm(pct: i32) -> i32 {
+pub(crate) fn signal_pct_to_rssi_dbm(pct: i32) -> i32 {
     let clamped = pct.clamp(0, 100);
     (clamped / 2) - 100
 }
@@ -439,7 +439,7 @@ fn normalize_windows_bssid(raw: &str) -> String {
 
 /// Parse `netsh wlan show interfaces` output (English and Simplified Chinese).
 #[allow(dead_code)]
-fn parse_netsh_interfaces(text: &str) -> WifiStatus {
+pub(crate) fn parse_netsh_interfaces(text: &str) -> WifiStatus {
     let mut status = WifiStatus::default();
     let mut band_raw = String::new();
     let mut signal_pct: Option<i32> = None;
@@ -588,7 +588,11 @@ fn parse_netsh_interfaces(text: &str) -> WifiStatus {
 
 /// Parse `netsh wlan show networks mode=bssid` output (English and Simplified Chinese).
 #[allow(dead_code)]
-fn parse_netsh_networks(text: &str, current_bssid: &str, current_channel: i32) -> Vec<NearbyAp> {
+pub(crate) fn parse_netsh_networks(
+    text: &str,
+    current_bssid: &str,
+    current_channel: i32,
+) -> Vec<NearbyAp> {
     #[derive(Default)]
     struct PendingBssid {
         ssid: String,

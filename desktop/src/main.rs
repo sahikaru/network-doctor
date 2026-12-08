@@ -7,6 +7,8 @@ mod collectors;
 mod diagnostics;
 mod engine;
 mod model;
+#[cfg(test)]
+mod property_tests;
 mod storage;
 mod tray;
 mod ui;

@@ -7,11 +7,13 @@ on:
     paths:
       - "desktop/**"
       - "scripts/package-macos.sh"
+      - "scripts/test-invariants.py"
       - ".github/workflows/desktop-ci.yml"
   pull_request:
     paths:
       - "desktop/**"
       - "scripts/package-macos.sh"
+      - "scripts/test-invariants.py"
       - ".github/workflows/desktop-ci.yml"
   workflow_dispatch:
 
@@ -55,6 +57,10 @@ jobs:
       - name: Verify shell script syntax
         working-directory: .
         run: bash -n scripts/package-macos.sh
+
+      - name: Run cross-repo invariant & contract tests
+        working-directory: .
+        run: python3 scripts/test-invariants.py
 
   check-windows:
     name: Check & Test (Windows)

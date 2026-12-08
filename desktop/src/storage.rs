@@ -133,19 +133,39 @@ impl Storage {
 /// Resolve a writable per-user data directory across macOS `.app` bundles, Windows, and Linux.
 /// Falls back to `./data` when standard environment variables are unavailable.
 fn resolve_data_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("NETWORK_DOCTOR_DATA_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    let custom = std::env::var("NETWORK_DOCTOR_DATA_DIR").ok();
+    let home = std::env::var("HOME").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let app_data = std::env::var("APPDATA").ok();
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_data_dir_with(
+        custom.as_deref(),
+        home.as_deref(),
+        local_app_data.as_deref(),
+        app_data.as_deref(),
+        xdg.as_deref(),
+        cwd,
+    )
+}
+
+pub(crate) fn resolve_data_dir_with(
+    custom: Option<&str>,
+    home: Option<&str>,
+    local_app_data: Option<&str>,
+    app_data: Option<&str>,
+    xdg_data_home: Option<&str>,
+    cwd: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(trimmed) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
     }
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(home) = std::env::var("HOME")
-            && !home.trim().is_empty()
-        {
-            return PathBuf::from(home)
+        let _ = (local_app_data, app_data, xdg_data_home);
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(h)
                 .join("Library")
                 .join("Application Support")
                 .join("Network Doctor");
@@ -154,38 +174,30 @@ fn resolve_data_dir() -> PathBuf {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
-            && !local_app_data.trim().is_empty()
-        {
-            return PathBuf::from(local_app_data).join("Network Doctor");
+        let _ = (home, xdg_data_home);
+        if let Some(p) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(p).join("Network Doctor");
         }
-        if let Ok(app_data) = std::env::var("APPDATA")
-            && !app_data.trim().is_empty()
-        {
-            return PathBuf::from(app_data).join("Network Doctor");
+        if let Some(p) = app_data.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(p).join("Network Doctor");
         }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-            && !xdg.trim().is_empty()
-        {
-            return PathBuf::from(xdg).join("network-doctor");
+        let _ = (local_app_data, app_data);
+        if let Some(x) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(x).join("network-doctor");
         }
-        if let Ok(home) = std::env::var("HOME")
-            && !home.trim().is_empty()
-        {
-            return PathBuf::from(home)
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(h)
                 .join(".local")
                 .join("share")
                 .join("network-doctor");
         }
     }
 
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("data")
+    cwd.unwrap_or_else(|| PathBuf::from(".")).join("data")
 }
 
 #[cfg(test)]

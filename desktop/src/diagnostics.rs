@@ -5,12 +5,44 @@ use crate::model::{
     RouterInfo, SegmentStatus, Severity, TelemetryState, WifiBand, WifiStatus,
 };
 
+// Single source of truth for latency scoring & blame thresholds.
+pub(crate) const ISP_DELTA_WARN_MS: f64 = 25.0;
+pub(crate) const ISP_DELTA_CRIT_MS: f64 = 50.0;
+pub(crate) const OVERSEAS_WARN_MS: f64 = 450.0;
+pub(crate) const OVERSEAS_CRIT_MS: f64 = 1200.0;
+
+#[inline]
+fn sanitize_ms(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+#[inline]
+fn sanitize_loss_pct(loss_pct: f64) -> f64 {
+    if loss_pct.is_finite() {
+        loss_pct.clamp(0.0, 100.0)
+    } else {
+        100.0
+    }
+}
+
+#[inline]
+pub(crate) fn compute_isp_delta(wan_avg: Option<f64>, gw_avg: Option<f64>) -> Option<f64> {
+    match (sanitize_ms(wan_avg), sanitize_ms(gw_avg)) {
+        (Some(w), Some(g)) => Some((w - g).max(0.0)),
+        (Some(w), None) => Some(w),
+        _ => None,
+    }
+}
+
 pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
     if samples.is_empty() {
         return PingStats::default();
     }
     let total = samples.len();
-    let ok: Vec<f64> = samples.iter().filter_map(|s| s.rtt_ms).collect();
+    let mut ok: Vec<f64> = samples
+        .iter()
+        .filter_map(|s| sanitize_ms(s.rtt_ms))
+        .collect();
     let loss_pct = ((total - ok.len()) as f64 / total as f64) * 100.0;
     if ok.is_empty() {
         return PingStats {
@@ -22,15 +54,6 @@ pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
 
     let sum: f64 = ok.iter().sum();
     let avg = sum / ok.len() as f64;
-    let mut sorted = ok.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let min = sorted[0];
-    let max = *sorted.last().unwrap_or(&min);
-    let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
-        .saturating_sub(1)
-        .min(sorted.len() - 1);
-    let p95 = sorted[p95_idx];
-
     let jitter = if ok.len() >= 2 {
         let diffs: f64 = ok.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
         diffs / (ok.len() - 1) as f64
@@ -38,8 +61,17 @@ pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
         0.0
     };
 
+    // Total order over finite non-negative f64 values prevents NaN comparator UB.
+    ok.sort_by(f64::total_cmp);
+    let min = ok[0];
+    let max = *ok.last().unwrap_or(&min);
+    let p95_idx = ((ok.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(ok.len() - 1);
+    let p95 = ok[p95_idx];
+
     PingStats {
-        avg_ms: Some(avg),
+        avg_ms: Some(avg.clamp(min, max)),
         min_ms: Some(min),
         max_ms: Some(max),
         p95_ms: Some(p95),
@@ -50,12 +82,11 @@ pub fn compute_ping_stats(samples: &VecDeque<PingSample>) -> PingStats {
 }
 
 pub fn recommend_5g_channel(aps: &[NearbyAp], router: &mut RouterInfo) {
-    // 5GHz 80MHz primary blocks in China/US: [36..=48], [52..=64 (DFS)], [149..=161]
+    // Orthogonal 80MHz 5GHz primary blocks in CN/US: [36..=48], [52..=64 (DFS)], [149..=161].
+    // Every candidate block is strictly reachable depending on neighbor distribution.
     let candidates = [
         (149, 149..=161, false, true),
         (36, 36..=48, false, false),
-        (153, 149..=161, false, false),
-        (44, 36..=48, false, false),
         (52, 52..=64, true, false),
     ];
 
@@ -129,10 +160,19 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
     let wan = &state.wan_stats;
     let co_neighbors = count_co_channel_neighbors(wifi, &state.nearby_aps);
 
+    let gw_avg = sanitize_ms(gw.avg_ms);
+    let gw_jitter = sanitize_ms(gw.jitter_ms);
+    let gw_peak = sanitize_ms(gw.max_ms);
+    let gw_loss = sanitize_loss_pct(gw.loss_pct);
+    let wan_avg = sanitize_ms(wan.avg_ms);
+    let wan_loss = sanitize_loss_pct(wan.loss_pct);
+    let overseas_ms = sanitize_ms(state.overseas_ms);
+    let isp_delta = compute_isp_delta(wan_avg, gw_avg);
+
     // 1) Wi-Fi dimension (0..=100)
     let wifi_score: i32 = if !wifi.connected {
         // Wired Ethernet check: if we have gateway ping, give neutral-good score
-        if gw.avg_ms.is_some() { 90 } else { 15 }
+        if gw_avg.is_some() { 90 } else { 15 }
     } else {
         let mut s = 100i32;
         if wifi.band == Some(WifiBand::Band2GHz) {
@@ -152,14 +192,14 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
             s -= 8; // DFS
         }
         s -= (co_neighbors as i32 * 6).min(24);
-        if wifi.tx_rate_mbps > 0.0 && wifi.tx_rate_mbps < 150.0 {
+        if wifi.tx_rate_mbps.is_finite() && wifi.tx_rate_mbps > 0.0 && wifi.tx_rate_mbps < 150.0 {
             s -= 12;
         }
         s.clamp(10, 100)
     };
 
     // 2) LAN / Gateway stability dimension (0..=100)
-    let lan_score: i32 = match gw.avg_ms {
+    let lan_score: i32 = match gw_avg {
         None => {
             if state.gateway_ip.is_none() {
                 20
@@ -176,45 +216,45 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
             } else if avg > 8.0 {
                 s -= 10;
             }
-            if let Some(jit) = gw.jitter_ms {
+            if let Some(jit) = gw_jitter {
                 if jit > 15.0 {
                     s -= 25;
                 } else if jit > 6.0 {
                     s -= 12;
                 }
             }
-            if let Some(peak) = gw.max_ms
+            if let Some(peak) = gw_peak
                 && peak >= 25.0
             {
                 s -= 12;
             }
-            s -= (gw.loss_pct * 3.0) as i32;
+            s -= (gw_loss * 3.0) as i32;
             s.clamp(5, 100)
         }
     };
 
     // 3) Broadband & Overseas/AI dimension (0..=100)
-    let wan_score: i32 = match wan.avg_ms {
+    let wan_score: i32 = match wan_avg {
         None => {
-            if state.overseas_ms.is_some() {
+            if overseas_ms.is_some() {
                 65
             } else {
                 20
             }
         }
-        Some(wan_avg) => {
+        Some(_) => {
             let mut s = 100i32;
-            let isp_delta = (wan_avg - gw.avg_ms.unwrap_or(0.0)).max(0.0);
-            if isp_delta > 60.0 {
+            let delta = isp_delta.unwrap_or(0.0);
+            if delta > ISP_DELTA_CRIT_MS {
                 s -= 30;
-            } else if isp_delta > 30.0 {
+            } else if delta > ISP_DELTA_WARN_MS {
                 s -= 15;
             }
-            s -= (wan.loss_pct * 2.5) as i32;
-            if let Some(ov) = state.overseas_ms {
-                if ov > 1200.0 {
+            s -= (wan_loss * 2.5) as i32;
+            if let Some(ov) = overseas_ms {
+                if ov > OVERSEAS_CRIT_MS {
                     s -= 25;
-                } else if ov > 500.0 {
+                } else if ov > OVERSEAS_WARN_MS {
                     s -= 10;
                 }
             } else if !state.domains.is_empty() {
@@ -258,11 +298,11 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
     };
 
     // Three-segment latency blame
-    let wifi_seg = match gw.avg_ms {
+    let wifi_seg = match gw_avg {
         Some(avg) => {
-            let jit = gw.jitter_ms.unwrap_or(0.0);
-            let peak = gw.max_ms.unwrap_or(avg);
-            let sev = if avg > 20.0 || gw.loss_pct > 2.0 || peak >= 40.0 {
+            let jit = gw_jitter.unwrap_or(0.0);
+            let peak = gw_peak.unwrap_or(avg);
+            let sev = if avg > 20.0 || gw_loss > 2.0 || peak >= 40.0 {
                 Severity::Critical
             } else if avg > 8.0 || jit > 5.0 || peak >= 25.0 {
                 Severity::Warning
@@ -286,16 +326,11 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
         },
     };
 
-    let isp_delta = match (wan.avg_ms, gw.avg_ms) {
-        (Some(w), Some(g)) => Some((w - g).max(0.5)),
-        (Some(w), None) => Some(w),
-        _ => None,
-    };
     let isp_seg = match isp_delta {
         Some(delta) => {
-            let sev = if delta > 50.0 || wan.loss_pct > 3.0 {
+            let sev = if delta > ISP_DELTA_CRIT_MS || wan_loss > 3.0 {
                 Severity::Critical
-            } else if delta > 25.0 {
+            } else if delta > ISP_DELTA_WARN_MS {
                 Severity::Warning
             } else {
                 Severity::Good
@@ -305,7 +340,7 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
                 subtitle: "国内宽带增量".into(),
                 latency_ms: Some(delta),
                 severity: sev,
-                detail: format!("宽带净增量 +{delta:.1}ms · 丢包 {:.1}%", wan.loss_pct),
+                detail: format!("宽带净增量 +{delta:.1}ms · 丢包 {wan_loss:.1}%"),
             }
         }
         None => SegmentStatus {
@@ -317,11 +352,11 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
         },
     };
 
-    let overseas_seg = match state.overseas_ms {
+    let overseas_seg = match overseas_ms {
         Some(ms) => {
-            let sev = if ms > 1200.0 {
+            let sev = if ms > OVERSEAS_CRIT_MS {
                 Severity::Critical
-            } else if ms > 450.0 {
+            } else if ms > OVERSEAS_WARN_MS {
                 Severity::Warning
             } else {
                 Severity::Good
@@ -343,7 +378,7 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
         },
     };
 
-    let (owner, verdict) = if gw.avg_ms.is_none() && wan.avg_ms.is_none() {
+    let (owner, verdict) = if gw_avg.is_none() && wan_avg.is_none() {
         (
             BlameOwner::Offline,
             "当前无法连通网关与公网，请检查 Wi-Fi 开关或网线连接。".to_string(),
@@ -368,6 +403,16 @@ pub fn evaluate_diagnostics(state: &mut TelemetryState) {
             BlameOwner::WifiLocal,
             "室内 Wi-Fi 存在轻微抖动或毛刺（建议固定 5GHz 信道 149 · 80MHz 消除跳频）。"
                 .to_string(),
+        )
+    } else if isp_seg.severity == Severity::Warning {
+        (
+            BlameOwner::IspBroadband,
+            "室内 Wi-Fi 正常，国内宽带段存在轻微波动或暂未响应，建议观察宽带出口负载。".to_string(),
+        )
+    } else if overseas_seg.severity == Severity::Warning {
+        (
+            BlameOwner::ProxyOrRemote,
+            "本地 Wi-Fi 与国内宽带健康，跨境代理或海外服务延迟偏高，可切换更近节点。".to_string(),
         )
     } else {
         (

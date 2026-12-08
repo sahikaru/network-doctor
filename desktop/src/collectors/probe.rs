@@ -48,7 +48,7 @@ pub fn ping_once(host: &str) -> Option<f64> {
     None
 }
 
-fn parse_ping_rtt_ms(line: &str) -> Option<f64> {
+pub(crate) fn parse_ping_rtt_ms(line: &str) -> Option<f64> {
     for token in ["time=", "time<", "时间=", "时间<"] {
         if let Some(pos) = line.find(token) {
             let after = &line[pos + token.len()..];

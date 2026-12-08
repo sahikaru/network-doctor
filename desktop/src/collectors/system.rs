@@ -190,7 +190,7 @@ pub fn detect_default_gateway() -> Option<String> {
     None
 }
 
-fn normalize_mac(raw: &str) -> String {
+pub(crate) fn normalize_mac(raw: &str) -> String {
     raw.split([':', '-'])
         .map(|part| {
             if part.len() == 1 {
@@ -497,7 +497,7 @@ pub fn audit_proxy_and_system(interfaces: &[InterfaceStats]) -> ProxyAudit {
 }
 
 #[allow(dead_code)]
-fn parse_windows_proxy_reg(text: &str, audit: &mut ProxyAudit) {
+pub(crate) fn parse_windows_proxy_reg(text: &str, audit: &mut ProxyAudit) {
     let mut enabled = false;
     let mut server = String::new();
 
@@ -549,7 +549,7 @@ fn parse_windows_proxy_reg(text: &str, audit: &mut ProxyAudit) {
 }
 
 #[allow(dead_code)]
-fn parse_windows_dns_servers(text: &str) -> Vec<String> {
+pub(crate) fn parse_windows_dns_servers(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         for token in line.split_whitespace() {
