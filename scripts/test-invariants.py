@@ -92,11 +92,18 @@ def test_ci_toolchain_contract() -> None:
 
 def test_single_core_web_and_sorry_contract() -> None:
     probe_rs = ROOT / "desktop" / "src" / "collectors" / "probe.rs"
+    wifi_rs = ROOT / "desktop" / "src" / "collectors" / "wifi.rs"
     web_html = ROOT / "web" / "index.html"
     assert web_html.is_file(), "Embedded web/index.html missing"
     assert '"/sorry/"' in probe_rs.read_text(encoding="utf-8"), "Rust probe.rs missing Google /sorry/ detection"
     assert "/api/stream" in web_html.read_text(encoding="utf-8"), "web/index.html missing SSE /api/stream integration"
-    print("[PASS] Single-core Rust web panel and Google /sorry/ detection contract verified")
+    # Regression guard: macOS CoreWLAN worker calls must drain ObjC autoreleasepool
+    # to prevent multi-gigabyte memory leaks on background threads without NSRunLoop.
+    wifi_src = wifi_rs.read_text(encoding="utf-8")
+    assert wifi_src.count("objc2::rc::autoreleasepool") >= 2, (
+        "wifi.rs must wrap both collect_wifi_status and scan_nearby_aps in objc2::rc::autoreleasepool"
+    )
+    print("[PASS] Single-core web, Google /sorry/, and macOS autoreleasepool leak-guard invariants verified")
 
 
 def main() -> None:

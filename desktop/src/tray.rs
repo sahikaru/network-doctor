@@ -85,6 +85,11 @@ pub struct TrayController {
     pause_item: MenuItem,
     last_bucket: HealthBucket,
     last_title: String,
+    last_status: String,
+    last_blame: String,
+    last_traffic: String,
+    last_pause: bool,
+    last_tooltip: String,
     pub window_hidden: Arc<AtomicBool>,
     pub quit_requested: Arc<AtomicBool>,
 }
@@ -220,6 +225,11 @@ impl TrayController {
             pause_item,
             last_bucket: HealthBucket::Unknown,
             last_title: "ND".into(),
+            last_status: String::new(),
+            last_blame: String::new(),
+            last_traffic: String::new(),
+            last_pause: false,
+            last_tooltip: String::new(),
             window_hidden,
             quit_requested,
         })
@@ -259,28 +269,48 @@ impl TrayController {
             "未连接".to_string()
         };
 
-        self.status_item.set_text(format!(
+        let status_text = format!(
             "健康分 {}/100 ({}) · {}",
             st.health.total, st.health.grade, wifi_desc
-        ));
-        self.blame_item
-            .set_text(format!("定责：{}", st.blame.owner.label()));
-        self.traffic_item.set_text(format!(
+        );
+        if status_text != self.last_status {
+            self.last_status = status_text.clone();
+            self.status_item.set_text(status_text);
+        }
+
+        let blame_text = format!("定责：{}", st.blame.owner.label());
+        if blame_text != self.last_blame {
+            self.last_blame = blame_text.clone();
+            self.blame_item.set_text(blame_text);
+        }
+
+        let traffic_text = format!(
             "流量：↓ {}  ↑ {}",
             format_bytes_per_sec(st.total_rx_bps),
             format_bytes_per_sec(st.total_tx_bps)
-        ));
-        self.pause_item.set_text(if st.paused {
-            "恢复实时 Ping"
-        } else {
-            "暂停实时 Ping"
-        });
+        );
+        if traffic_text != self.last_traffic {
+            self.last_traffic = traffic_text.clone();
+            self.traffic_item.set_text(traffic_text);
+        }
+
+        if st.paused != self.last_pause {
+            self.last_pause = st.paused;
+            self.pause_item.set_text(if st.paused {
+                "恢复实时 Ping"
+            } else {
+                "暂停实时 Ping"
+            });
+        }
 
         let tooltip = format!(
             "Network Doctor (GPUI) · 健康分 {}/100\n{}\n{}",
             st.health.total, wifi_desc, st.blame.verdict
         );
-        let _ = self.tray.set_tooltip(Some(tooltip));
+        if tooltip != self.last_tooltip {
+            self.last_tooltip = tooltip.clone();
+            let _ = self.tray.set_tooltip(Some(tooltip));
+        }
     }
 
     pub fn hide_window(&self) {

@@ -183,7 +183,9 @@ mod macos {
     }
 
     pub fn collect_wifi_status() -> WifiStatus {
-        unsafe {
+        // Pure Rust worker threads have no Cocoa NSRunLoop; drain every CoreWLAN/XPC
+        // autoreleased object on every tick to prevent unbounded memory growth.
+        objc2::rc::autoreleasepool(|_| unsafe {
             let client = CWWiFiClient::sharedWiFiClient();
             if let Some(iface) = client.interface() {
                 read_interface(&iface)
@@ -193,11 +195,11 @@ mod macos {
                     ..WifiStatus::default()
                 }
             }
-        }
+        })
     }
 
     pub fn scan_nearby_aps(current_bssid: &str, current_channel: i32) -> Vec<NearbyAp> {
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let client = CWWiFiClient::sharedWiFiClient();
             let Some(iface) = client.interface() else {
                 return Vec::new();
@@ -243,7 +245,7 @@ mod macos {
 
             list.sort_by(|a, b| b.rssi_dbm.cmp(&a.rssi_dbm));
             list
-        }
+        })
     }
 }
 
