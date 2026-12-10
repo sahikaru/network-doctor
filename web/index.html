@@ -46,6 +46,8 @@
   .form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   input, select { background: var(--card2); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
   pre { background: var(--card2); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; color: #cbd5e1; margin-top: 8px; }
+  .ver-badge { position: fixed; right: 16px; bottom: 12px; z-index: 20; padding: 4px 10px; border-radius: 8px; background: rgba(18,26,42,.86); border: 1px solid var(--border); color: var(--muted); font-size: 12px; cursor: pointer; backdrop-filter: blur(8px); }
+  .ver-badge:hover { color: var(--fg); border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -167,6 +169,8 @@
   </section>
 </main>
 
+<button id="app-ver-badge" class="ver-badge mono" title="点击复制当前版本信息" onclick="copyVersion()">v--</button>
+
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -232,7 +236,22 @@ function renderAi(elId, r) {
     ${r.fix_command ? `<pre>${esc(r.fix_command)}</pre>` : ""}`;
 }
 
+function copyVersion() {
+  const ver = $("app-ver-badge").dataset.ver || $("app-ver-badge").textContent;
+  const text = `Network Doctor ${ver} · Rust Single-Core Web Panel`;
+  if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+  const b = $("banner");
+  b.style.display = "block";
+  b.textContent = `${text}（已复制）`;
+}
+
 function render(st) {
+  if (st.app_version) {
+    const vb = $("app-ver-badge");
+    vb.textContent = st.app_version;
+    vb.dataset.ver = st.app_version;
+    vb.title = `Network Doctor ${st.app_version} · 点击复制版本信息`;
+  }
   $("speed-pill").textContent = `↓ ${fmtBps(st.total_rx_bps||0)} · ↑ ${fmtBps(st.total_tx_bps||0)}`;
   $("pause-btn").textContent = st.paused ? "恢复 Ping" : "暂停 Ping";
   const banner = $("banner");

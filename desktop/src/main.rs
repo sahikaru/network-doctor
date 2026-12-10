@@ -14,13 +14,21 @@ mod tray;
 mod ui;
 mod web_server;
 
+#[cfg(target_os = "macos")]
+use gpui_kit::KeyBinding;
 use gpui_kit::{
-    AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-    point, px, size,
+    AppContext, Bounds, ClipboardItem, Menu, MenuItem, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, point, px, size,
 };
 
 use crate::engine::EngineHandle;
 use crate::ui::NetworkDoctorView;
+
+mod app_actions {
+    use gpui_kit as gpui;
+
+    gpui_kit::actions!(network_doctor, [ShowAbout, ShowMainWindow, QuitApp]);
+}
 
 fn parse_web_mode_args() -> Option<(String, u16)> {
     let mut web_mode = false;
@@ -63,6 +71,33 @@ fn main() {
         .with_assets(ui::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+
+            let about_tx = engine.cmd_tx.clone();
+            cx.on_action(move |_: &app_actions::ShowAbout, cx| {
+                tray::platform_show_window();
+                cx.activate(true);
+                cx.write_to_clipboard(ClipboardItem::new_string(model::app_about_summary()));
+                let _ = about_tx.send(model::WorkerCommand::ShowAboutVersion);
+            });
+            cx.on_action(|_: &app_actions::ShowMainWindow, cx| {
+                tray::platform_show_window();
+                cx.activate(true);
+            });
+            cx.on_action(|_: &app_actions::QuitApp, cx| {
+                cx.quit();
+            });
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([KeyBinding::new("cmd-q", app_actions::QuitApp, None)]);
+            cx.set_menus([Menu::new("Network Doctor").items([
+                MenuItem::action(
+                    format!("关于 Network Doctor ({})", model::app_version_tag()),
+                    app_actions::ShowAbout,
+                ),
+                MenuItem::separator(),
+                MenuItem::action("显示主诊断面板", app_actions::ShowMainWindow),
+                MenuItem::separator(),
+                MenuItem::action("退出 Network Doctor", app_actions::QuitApp),
+            ])]);
 
             let bounds = Bounds::centered(None, size(px(1140.0), px(760.0)), cx);
             let options = WindowOptions {

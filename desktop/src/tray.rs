@@ -5,7 +5,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::engine::WakeFn;
-use crate::model::{TelemetryState, WorkerCommand, format_bytes_per_sec};
+use crate::model::{TelemetryState, WorkerCommand, app_version_tag, format_bytes_per_sec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HealthBucket {
@@ -101,9 +101,10 @@ impl TrayController {
     ) -> Option<Self> {
         let menu = Menu::new();
 
+        let version_tag = app_version_tag();
         let status_item = MenuItem::with_id(
             MenuId::new("status"),
-            "Network Doctor (GPUI) · 初始化中…",
+            format!("Network Doctor {version_tag} · 初始化中…"),
             false,
             None,
         );
@@ -122,6 +123,12 @@ impl TrayController {
         let burst_item = MenuItem::with_id(MenuId::new("burst"), "30 包网关复测", true, None);
         let scan_item = MenuItem::with_id(MenuId::new("scan"), "扫描 5GHz 周边频谱", true, None);
         let pause_item = MenuItem::with_id(MenuId::new("pause"), "暂停实时 Ping", true, None);
+        let about_item = MenuItem::with_id(
+            MenuId::new("about"),
+            format!("关于 Network Doctor ({version_tag})"),
+            true,
+            None,
+        );
         let quit_item = MenuItem::with_id(MenuId::new("quit"), "退出 Network Doctor", true, None);
 
         let _ = menu.append(&status_item);
@@ -136,6 +143,7 @@ impl TrayController {
         let _ = menu.append(&scan_item);
         let _ = menu.append(&pause_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&about_item);
         let _ = menu.append(&quit_item);
 
         let icon = render_wifi_icon(HealthBucket::Unknown);
@@ -144,7 +152,7 @@ impl TrayController {
             .with_menu_on_left_click(false)
             .with_icon(icon)
             .with_title("ND")
-            .with_tooltip("Network Doctor (GPUI) · 本地实时网络诊断")
+            .with_tooltip(format!("Network Doctor {version_tag} · 本地实时网络诊断"))
             .build()
             .ok()?;
 
@@ -202,6 +210,11 @@ impl TrayController {
                     }
                     "pause" => {
                         let _ = cmd_tx.send(WorkerCommand::TogglePause);
+                    }
+                    "about" => {
+                        platform_show_window();
+                        hidden.store(false, Ordering::Relaxed);
+                        let _ = cmd_tx.send(WorkerCommand::ShowAboutVersion);
                     }
                     "quit" => {
                         quit.store(true, Ordering::SeqCst);
@@ -304,8 +317,11 @@ impl TrayController {
         }
 
         let tooltip = format!(
-            "Network Doctor (GPUI) · 健康分 {}/100\n{}\n{}",
-            st.health.total, wifi_desc, st.blame.verdict
+            "Network Doctor {} · 健康分 {}/100\n{}\n{}",
+            app_version_tag(),
+            st.health.total,
+            wifi_desc,
+            st.blame.verdict
         );
         if tooltip != self.last_tooltip {
             self.last_tooltip = tooltip.clone();

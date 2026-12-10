@@ -539,6 +539,13 @@ fn command_loop(
                     notify_ui(&wk2);
                 });
             }
+            WorkerCommand::ShowAboutVersion => {
+                let mut st = state.lock().unwrap();
+                st.status_banner = Some(crate::model::app_about_summary());
+                st.revision += 1;
+                drop(st);
+                notify_ui(&waker);
+            }
         }
     }
 }

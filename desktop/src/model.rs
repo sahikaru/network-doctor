@@ -379,8 +379,23 @@ pub struct AiDiagReport {
     pub fix_command: String,
 }
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn app_version_tag() -> String {
+    format!("v{APP_VERSION}")
+}
+
+pub fn app_about_summary() -> String {
+    format!(
+        "Network Doctor v{APP_VERSION} · {} ({}) · Rust Single-Core",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetryState {
+    pub app_version: String,
     pub revision: u64,
     pub updated_at: DateTime<Local>,
     pub paused: bool,
@@ -416,6 +431,7 @@ pub struct TelemetryState {
 impl Default for TelemetryState {
     fn default() -> Self {
         Self {
+            app_version: app_version_tag(),
             revision: 1,
             updated_at: Local::now(),
             paused: false,
@@ -475,6 +491,7 @@ pub enum WorkerCommand {
     RunClaudeDiag,
     RunGeminiDiag,
     TogglePause,
+    ShowAboutVersion,
 }
 
 pub fn default_domains() -> Vec<DomainTarget> {

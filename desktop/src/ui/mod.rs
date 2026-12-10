@@ -341,7 +341,7 @@ impl Render for NetworkDoctorView {
                             .into_any_element(),
                     }),
             )
-            .child(self.render_footer(&snap, mono, pal))
+            .child(self.render_footer(&snap, mono, pal, cx))
             .when_some(self.toast.clone(), |el, (kind, msg, _)| {
                 el.child(
                     div()
@@ -2942,7 +2942,22 @@ impl NetworkDoctorView {
         snap: &TelemetryState,
         mono: SharedString,
         pal: UiPalette,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let version_tag = crate::model::app_version_tag();
+        let about_summary = crate::model::app_about_summary();
+        let version_btn = UiButton::new("btn-footer-version", pal)
+            .outline()
+            .xsmall()
+            .label(version_tag)
+            .tooltip(format!("{about_summary} · 点击复制版本信息"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let summary = crate::model::app_about_summary();
+                cx.write_to_clipboard(ClipboardItem::new_string(summary.clone()));
+                this.show_toast(AlertKind::Info, format!("{summary}（已复制）"), cx);
+            }))
+            .build();
+
         h_flex()
             .w_full()
             .h(px(30.0))
@@ -2984,11 +2999,11 @@ impl NetworkDoctorView {
                     ),
             )
             .child(
-                div()
+                h_flex()
                     .flex_shrink_0()
-                    .font_family(mono)
-                    .whitespace_nowrap()
-                    .child(format!(
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().font_family(mono).whitespace_nowrap().child(format!(
                         "{} · 更新于 {}",
                         if self.floating {
                             "浮窗置顶中"
@@ -2996,7 +3011,8 @@ impl NetworkDoctorView {
                             "普通窗口"
                         },
                         snap.updated_at.format("%H:%M:%S")
-                    )),
+                    )))
+                    .child(version_btn),
             )
     }
 }

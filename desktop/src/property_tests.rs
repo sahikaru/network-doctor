@@ -25,8 +25,8 @@ use crate::diagnostics::{
     compute_ping_stats, count_co_channel_neighbors, evaluate_diagnostics, recommend_5g_channel,
 };
 use crate::model::{
-    BlameOwner, NearbyAp, PingSample, PingStats, ProxyAudit, RouterInfo, Severity, TelemetryState,
-    WifiBand, WifiStatus,
+    APP_VERSION, BlameOwner, NearbyAp, PingSample, PingStats, ProxyAudit, RouterInfo, Severity,
+    TelemetryState, WifiBand, WifiStatus, app_about_summary, app_version_tag,
 };
 use crate::storage::resolve_data_dir_with;
 use crate::web_server::parse_request_line;
@@ -665,4 +665,23 @@ utun2: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
         let b = rng.gen_ascii_noise(200);
         let _ = parse_macos_tun_interfaces(&a, &b);
     }
+}
+
+#[test]
+fn prop_app_version_metadata_single_source_of_truth() {
+    assert!(!APP_VERSION.is_empty());
+    assert!(
+        APP_VERSION.split('.').count() >= 3,
+        "APP_VERSION must be valid SemVer: {APP_VERSION}"
+    );
+    let tag = app_version_tag();
+    assert_eq!(tag, format!("v{APP_VERSION}"));
+
+    let summary = app_about_summary();
+    assert!(summary.contains(&tag));
+    assert!(summary.contains(std::env::consts::OS));
+    assert!(summary.contains(std::env::consts::ARCH));
+
+    let state = TelemetryState::default();
+    assert_eq!(state.app_version, tag);
 }
