@@ -116,7 +116,7 @@ pub(crate) fn iata_pop_geo(code: &str) -> Option<(&'static str, &'static str, f6
         "MEL" => Some(("墨尔本", "AU", -37.81, 144.96)),
         "AKL" => Some(("奥克兰", "NZ", -36.85, 174.76)),
         "BKK" => Some(("曼谷", "TH", 13.76, 100.50)),
-        "KUL" => Some(("吉隆坡", "MY", 3.14, 101.69)),
+        "KUL" => Some(("吉隆坡", "MY", 3.139, 101.69)),
         "MNL" => Some(("马尼拉", "PH", 14.60, 120.98)),
         "BOM" => Some(("孟买", "IN", 19.08, 72.88)),
         "DEL" => Some(("新德里", "IN", 28.61, 77.21)),
@@ -151,7 +151,7 @@ pub(crate) fn country_centroid(code: &str) -> Option<(&'static str, f64, f64)> {
         "IN" => Some(("孟买", 19.08, 72.88)),
         "BR" => Some(("圣保罗", -23.55, -46.63)),
         "TH" => Some(("曼谷", 13.76, 100.50)),
-        "MY" => Some(("吉隆坡", 3.14, 101.69)),
+        "MY" => Some(("吉隆坡", 3.139, 101.69)),
         _ => None,
     }
 }

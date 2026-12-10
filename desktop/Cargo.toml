@@ -1,6 +1,6 @@
 [package]
 name = "network-doctor"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "Pure Rust macOS/Desktop system tray network diagnostics and Wi-Fi monitor built with GPUI Kit"
 
