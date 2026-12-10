@@ -454,6 +454,26 @@ pub struct RouteHop {
     pub is_fake_ip: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BgpHopNode {
+    pub asn: String,
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub city: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BgpRouteHint {
+    pub source_asn: String,
+    pub source_label: String,
+    pub target_asn: String,
+    pub match_type: String,
+    pub rrc_location: String,
+    pub disclaimer: String,
+    pub hops: Vec<BgpHopNode>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceRouteSummary {
     pub id: String,
@@ -479,6 +499,8 @@ pub struct ServiceRouteSummary {
     #[serde(default)]
     pub trace_engine: String,
     pub hops: Vec<RouteHop>,
+    #[serde(default)]
+    pub bgp_as_path: Option<BgpRouteHint>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

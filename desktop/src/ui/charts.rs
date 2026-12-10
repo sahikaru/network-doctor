@@ -9,11 +9,173 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, rgb, size,
 };
 
+use crate::collectors::route::is_hop_physically_bogus;
 use crate::model::{
     DomainProbeRecord, HistoryPoint, NearbyAp, PingSample, RouteHop, RouteTarget,
     RouteTopologyReport, ServiceRouteSummary, Severity, WifiBand,
 };
 use crate::ui::theme::UiPalette;
+
+/// 2D zoom & pan viewport controller for the interactive Pacific global routing map.
+#[derive(Debug, Clone)]
+pub struct MapViewport {
+    /// Zoom factor in `[1.0, 6.0]`.
+    pub zoom: f32,
+    /// Normalized viewport center X in `[0.0, 1.0]`.
+    pub cx: f32,
+    /// Normalized viewport center Y in `[0.0, 1.0]`.
+    pub cy: f32,
+    /// Drag anchor `(start_px_x, start_px_y, start_cx, start_cy)`.
+    pub drag_anchor: Option<(f32, f32, f32, f32)>,
+    /// Last painted canvas bounds (window coordinates).
+    pub bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Default for MapViewport {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            cx: 0.5,
+            cy: 0.5,
+            drag_anchor: None,
+            bounds: Rc::new(Cell::new(Bounds::default())),
+        }
+    }
+}
+
+impl MapViewport {
+    pub fn clamp(&mut self) {
+        self.zoom = self.zoom.clamp(1.0, 6.0);
+        let half = 0.5 / self.zoom;
+        self.cx = self.cx.clamp(half, (1.0 - half).max(half));
+        self.cy = self.cy.clamp(half, (1.0 - half).max(half));
+    }
+
+    pub fn reset(&mut self) {
+        self.zoom = 1.0;
+        self.cx = 0.5;
+        self.cy = 0.5;
+        self.drag_anchor = None;
+    }
+
+    pub fn focus_point(&mut self, nx: f32, ny: f32, zoom: f32) {
+        self.zoom = zoom.clamp(1.0, 6.0);
+        self.cx = nx;
+        self.cy = ny;
+        self.drag_anchor = None;
+        self.clamp();
+    }
+
+    pub fn focus_pair(&mut self, a: (f32, f32), b: (f32, f32)) {
+        let dx = (a.0 - b.0).abs();
+        let dy = (a.1 - b.1).abs();
+        let span = (dx * 1.65).max(dy * 1.9).max(0.22);
+        self.zoom = (0.9 / span).clamp(1.2, 3.4);
+        self.cx = (a.0 + b.0) * 0.5;
+        self.cy = (a.1 + b.1) * 0.5;
+        self.drag_anchor = None;
+        self.clamp();
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, anchor_x: f32, anchor_y: f32) {
+        let prev = self.zoom.clamp(1.0, 6.0);
+        let next = (prev * factor).clamp(1.0, 6.0);
+        if (next - prev).abs() < 1e-4 {
+            return;
+        }
+        let ax = anchor_x.clamp(0.0, 1.0);
+        let ay = anchor_y.clamp(0.0, 1.0);
+        let wx = self.cx + (ax - 0.5) / prev;
+        let wy = self.cy + (ay - 0.5) / prev;
+        self.zoom = next;
+        self.cx = wx - (ax - 0.5) / next;
+        self.cy = wy - (ay - 0.5) / next;
+        self.clamp();
+    }
+
+    pub fn world_to_screen(&self, nx: f32, ny: f32) -> (f32, f32) {
+        let z = self.zoom.clamp(1.0, 6.0);
+        let sx = (nx - self.cx) * z + 0.5;
+        let sy = (ny - self.cy) * z + 0.5;
+        (sx, sy)
+    }
+
+    fn norm_pos(&self, pos: Point<Pixels>) -> Option<(f32, f32)> {
+        let b = self.bounds.get();
+        let w: f32 = b.size.width.into();
+        let h: f32 = b.size.height.into();
+        if w <= 10.0 || h <= 10.0 {
+            return None;
+        }
+        let ox: f32 = b.origin.x.into();
+        let oy: f32 = b.origin.y.into();
+        let px_x: f32 = pos.x.into();
+        let px_y: f32 = pos.y.into();
+        if px_x < ox || px_x > ox + w || px_y < oy || px_y > oy + h {
+            return None;
+        }
+        Some((
+            ((px_x - ox) / w).clamp(0.0, 1.0),
+            ((px_y - oy) / h).clamp(0.0, 1.0),
+        ))
+    }
+
+    pub fn on_mouse_down(&mut self, ev: &MouseDownEvent) -> bool {
+        if ev.click_count >= 2 {
+            self.reset();
+            return true;
+        }
+        self.drag_anchor = Some((ev.position.x.into(), ev.position.y.into(), self.cx, self.cy));
+        false
+    }
+
+    pub fn on_mouse_move(&mut self, ev: &MouseMoveEvent) -> bool {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.drag_anchor = None;
+            return false;
+        }
+        let Some((sx, sy, scx, scy)) = self.drag_anchor else {
+            return false;
+        };
+        let b = self.bounds.get();
+        let w = f32::from(b.size.width).max(1.0);
+        let h = f32::from(b.size.height).max(1.0);
+        let cur_x: f32 = ev.position.x.into();
+        let cur_y: f32 = ev.position.y.into();
+        let dx = (cur_x - sx) / w / self.zoom.clamp(1.0, 6.0);
+        let dy = (cur_y - sy) / h / self.zoom.clamp(1.0, 6.0);
+        let prev = (self.cx, self.cy);
+        self.cx = scx - dx;
+        self.cy = scy - dy;
+        self.clamp();
+        (self.cx - prev.0).abs() > 1e-4 || (self.cy - prev.1).abs() > 1e-4
+    }
+
+    pub fn on_scroll(&mut self, ev: &ScrollEvent) -> bool {
+        let Some((ax, ay)) = self.norm_pos(ev.position) else {
+            return false;
+        };
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            ScrollDelta::Lines(p) => (p.x * 24.0, p.y * 24.0),
+        };
+        if (ev.modifiers.platform || ev.modifiers.control || ev.modifiers.alt) && dy.abs() > 0.5 {
+            let factor = if dy > 0.0 { 1.18 } else { 1.0 / 1.18 };
+            self.zoom_by(factor, ax, ay);
+            return true;
+        }
+        if self.zoom > 1.01 && (dx.abs() > 1.0 || dy.abs() > 1.0) {
+            let b = self.bounds.get();
+            let w = f32::from(b.size.width).max(1.0);
+            let h = f32::from(b.size.height).max(1.0);
+            self.cx -= (dx / w) / self.zoom;
+            self.cy -= (dy / h) / self.zoom;
+            self.clamp();
+            return true;
+        }
+        false
+    }
+}
 
 /// Interactive zoom, pan, and hover state shared by waveform & spectrum charts.
 #[derive(Debug, Clone)]
@@ -1647,6 +1809,7 @@ fn paint_cubic_flow(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_map_arc(
     window: &mut Window,
     p0: (f32, f32),
@@ -1654,9 +1817,13 @@ fn paint_map_arc(
     lift: f32,
     color: Hsla,
     active: bool,
+    dashed: bool,
 ) {
     let mid_x = (p0.0 + p2.0) * 0.5;
     let dist = ((p2.0 - p0.0).powi(2) + (p2.1 - p0.1).powi(2)).sqrt();
+    if dist < 2.5 {
+        return;
+    }
     let mid_y = (p0.1 + p2.1) * 0.5 - (dist * 0.22 + lift).min(78.0);
     let segs = 32usize;
 
@@ -1667,27 +1834,45 @@ fn paint_map_arc(
         (x, y)
     };
 
-    let mut glow_pb = PathBuilder::stroke(px(if active { 6.0 } else { 4.0 }));
-    let mut core_pb = PathBuilder::stroke(px(if active { 2.0 } else { 1.3 }));
-    for i in 0..=segs {
-        let (x, y) = eval(i as f32 / segs as f32);
-        let pt = point(px(x), px(y));
-        if i == 0 {
-            glow_pb.move_to(pt);
-            core_pb.move_to(pt);
-        } else {
-            glow_pb.line_to(pt);
-            core_pb.line_to(pt);
+    if dashed {
+        let dash_count = 14usize;
+        for d in 0..dash_count {
+            let t0 = d as f32 / dash_count as f32;
+            let t1 = ((d as f32 + 0.58) / dash_count as f32).min(1.0);
+            let a = eval(t0);
+            let b = eval((t0 + t1) * 0.5);
+            let c = eval(t1);
+            let mut pb = PathBuilder::stroke(px(if active { 1.8 } else { 1.2 }));
+            pb.move_to(point(px(a.0), px(a.1)));
+            pb.line_to(point(px(b.0), px(b.1)));
+            pb.line_to(point(px(c.0), px(c.1)));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color.opacity(if active { 0.80 } else { 0.25 }));
+            }
+        }
+    } else {
+        let mut glow_pb = PathBuilder::stroke(px(if active { 6.0 } else { 4.0 }));
+        let mut core_pb = PathBuilder::stroke(px(if active { 2.0 } else { 1.3 }));
+        for i in 0..=segs {
+            let (x, y) = eval(i as f32 / segs as f32);
+            let pt = point(px(x), px(y));
+            if i == 0 {
+                glow_pb.move_to(pt);
+                core_pb.move_to(pt);
+            } else {
+                glow_pb.line_to(pt);
+                core_pb.line_to(pt);
+            }
+        }
+        if let Ok(path) = glow_pb.build() {
+            window.paint_path(path, color.opacity(if active { 0.24 } else { 0.08 }));
+        }
+        if let Ok(path) = core_pb.build() {
+            window.paint_path(path, color.opacity(if active { 0.90 } else { 0.30 }));
         }
     }
-    if let Ok(path) = glow_pb.build() {
-        window.paint_path(path, color.opacity(if active { 0.24 } else { 0.08 }));
-    }
-    if let Ok(path) = core_pb.build() {
-        window.paint_path(path, color.opacity(if active { 0.90 } else { 0.30 }));
-    }
 
-    if active {
+    if active && !dashed {
         for t in [0.30f32, 0.65] {
             let (bx, by) = eval(t);
             window.paint_quad(quad(
@@ -2013,7 +2198,7 @@ pub fn route_flow_topology_chart(
                 format!("线路特征：{}", report.backbone_tag)
             };
             let meta = if report.underlay_hops.is_empty() {
-                "支持 MTR 丢包/多跳与 CN2/9929 识别".to_string()
+                "自动识别代理中转入口、骨干线路与逐跳延迟".to_string()
             } else {
                 format!("底层实测 {} 跳", report.underlay_hops.len())
             };
@@ -2216,11 +2401,13 @@ pub fn route_flow_topology_chart(
 }
 
 fn geo_distinct(a: (f64, f64), b: (f64, f64)) -> bool {
-    (a.0 - b.0).abs() >= 1.8 || (a.1 - b.1).abs() >= 1.8
+    // 0.45 deg (~50 km) separates nearby hubs like Guangzhou & Hong Kong cleanly while deduplicating same-city routers
+    (a.0 - b.0).abs() >= 0.45 || (a.1 - b.1).abs() >= 0.45
 }
 
-/// Extract ordered, deduplicated intermediate public router cities from MTR hops for map plotting.
-/// Filters out private/Fake-IP hops and routers colocated with `start`, `end`, or an earlier waypoint.
+/// Extract ordered, deduplicated intermediate public router cities from hops for map plotting.
+/// Filters out private/Fake-IP hops, speed-of-light bogus GeoIP coordinates, and routers colocated
+/// with `start`, `end`, or an earlier waypoint.
 pub(crate) fn extract_map_waypoints(
     hops: &[RouteHop],
     start: (f64, f64),
@@ -2228,7 +2415,7 @@ pub(crate) fn extract_map_waypoints(
 ) -> Vec<(String, f64, f64, Option<f64>)> {
     let mut out: Vec<(String, f64, f64, Option<f64>)> = Vec::new();
     for h in hops {
-        if h.is_private || h.is_fake_ip {
+        if h.is_private || h.is_fake_ip || h.hop == 1 || is_hop_physically_bogus(h, start) {
             continue;
         }
         let (Some(la), Some(lo)) = (h.lat, h.lon) else {
@@ -2253,13 +2440,15 @@ pub(crate) fn extract_map_waypoints(
             continue;
         }
         let label = match (h.city.as_deref(), h.country.as_deref()) {
-            (Some(c), Some(cc)) if !c.is_empty() && cc != "CN" => format!("{c} ({cc})"),
+            (Some(c), Some(cc)) if !c.is_empty() && cc != "CN" && !c.contains(cc) => {
+                format!("{c} ({cc})")
+            }
             (Some(c), _) if !c.is_empty() => c.to_string(),
             (None, Some(cc)) if !cc.is_empty() => cc.to_string(),
             _ => continue,
         };
         out.push((label, la, lo, h.rtt_ms));
-        if out.len() >= 5 {
+        if out.len() >= 6 {
             break;
         }
     }
@@ -2273,21 +2462,23 @@ fn waypoint_pill(text: impl Into<SharedString>, accent: Hsla, mono: SharedString
         .rounded_full()
         .bg(rgb(0x0A101B))
         .border_1()
-        .border_color(accent.opacity(0.50))
+        .border_color(accent.opacity(0.55))
         .font_family(mono)
-        .text_size(px(9.0))
+        .text_size(px(9.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(accent)
         .whitespace_nowrap()
         .child(text.into())
 }
 
-/// Luolei-inspired Pacific-centered dot-matrix global arc map ("全球链路一览").
-/// Plots real MTR intermediate city hops, detected proxy entry/relay city, egress hub,
-/// and trans-Pacific arcs to all target services.
+/// Interactive zoomable & pannable Pacific-centered dot-matrix global routing map ("全球链路一览").
+/// Supports dual-path view: proxy underlay + encrypted tunnel/BGP dashed arcs, or focused service's
+/// direct physical multi-hop chain (e.g., Beijing -> Hong Kong -> Singapore -> GitHub).
 pub fn route_global_map_chart(
     report: &RouteTopologyReport,
     selected: Option<&str>,
+    show_direct_hops: bool,
+    viewport: &MapViewport,
     mono: SharedString,
 ) -> impl IntoElement {
     let dark_bg: Hsla = rgb(0x070B12).into();
@@ -2295,20 +2486,22 @@ pub fn route_global_map_chart(
     let teal: Hsla = rgb(0x2DD4BF).into();
     let amber: Hsla = rgb(0xF5B454).into();
     let indigo: Hsla = rgb(0x8B9CFF).into();
+    let sky: Hsla = rgb(0x38BDF8).into();
+    let pink: Hsla = rgb(0xF472B6).into();
 
     let local_latlon = match (report.local_geo.lat, report.local_geo.lon) {
         (Some(la), Some(lo)) => (la, lo),
         _ => (31.23, 121.47),
     };
-    let local_pt = project_pacific(local_latlon.0, local_latlon.1);
+    let local_world = project_pacific(local_latlon.0, local_latlon.1);
 
     let egress_latlon = match (report.egress_geo.lat, report.egress_geo.lon) {
         (Some(la), Some(lo)) => Some((la, lo)),
         _ => None,
     };
-    let egress_pt = egress_latlon.map(|(la, lo)| project_pacific(la, lo));
+    let egress_world = egress_latlon.map(|(la, lo)| project_pacific(la, lo));
 
-    // Check if we detected a geographically distinct proxy entry / transit relay city
+    // Geographically distinct proxy entry / transit relay city (0.45 deg separates Guangzhou & HK cleanly)
     let proxy_entry_node: Option<((f32, f32), (f64, f64), String)> = report
         .proxy_entry_geo
         .as_ref()
@@ -2329,48 +2522,56 @@ pub fn route_global_map_chart(
             (project_pacific(ll.0, ll.1), ll, lbl)
         });
 
-    // Extract real MTR intermediate backbone cities (prefer focused service's trace if richer, else underlay)
-    let end_anchor = proxy_entry_node
+    let underlay_anchor = proxy_entry_node
         .as_ref()
         .map(|(_, ll, _)| *ll)
         .or(egress_latlon);
-    let focused_hops = selected
-        .and_then(|id| report.services.iter().find(|s| s.id == id))
-        .map(|s| s.hops.as_slice())
-        .filter(|h| !h.is_empty());
-    let mut raw_waypoints = focused_hops
-        .map(|h| extract_map_waypoints(h, local_latlon, end_anchor))
-        .unwrap_or_default();
-    if raw_waypoints.is_empty() {
-        raw_waypoints = extract_map_waypoints(&report.underlay_hops, local_latlon, end_anchor);
-    }
-    // Also filter any waypoint colocated with egress_latlon so we don't duplicate the landing hub
+    let mut raw_underlay =
+        extract_map_waypoints(&report.underlay_hops, local_latlon, underlay_anchor);
     if let Some(el) = egress_latlon {
-        raw_waypoints.retain(|(_, la, lo, _)| geo_distinct((*la, *lo), el));
+        raw_underlay.retain(|(_, la, lo, _)| geo_distinct((*la, *lo), el));
     }
+
+    // When viewing direct physical comparison for a focused service, extract its full multi-hop cities
+    // WITHOUT stripping against Guangzhou proxy entry (direct path bypasses the proxy relay!)
+    let focused_svc = selected.and_then(|id| report.services.iter().find(|s| s.id == id));
+    let raw_direct = if show_direct_hops {
+        focused_svc
+            .map(|s| extract_map_waypoints(&s.hops, local_latlon, None))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     #[derive(Clone)]
     struct MapWaypoint {
-        pt: (f32, f32),
+        world_pt: (f32, f32),
         label: String,
     }
-    let waypoints: Vec<MapWaypoint> = raw_waypoints
+    let underlay_waypoints: Vec<MapWaypoint> = raw_underlay
         .into_iter()
-        .map(|(city, la, lo, rtt)| {
-            let label = match rtt {
+        .map(|(city, la, lo, rtt)| MapWaypoint {
+            world_pt: project_pacific(la, lo),
+            label: match rtt {
                 Some(ms) => format!("{city} {ms:.0}ms"),
                 None => city,
-            };
-            MapWaypoint {
-                pt: project_pacific(la, lo),
-                label,
-            }
+            },
+        })
+        .collect();
+    let direct_waypoints: Vec<MapWaypoint> = raw_direct
+        .into_iter()
+        .map(|(city, la, lo, rtt)| MapWaypoint {
+            world_pt: project_pacific(la, lo),
+            label: match rtt {
+                Some(ms) => format!("{city} {ms:.0}ms"),
+                None => city,
+            },
         })
         .collect();
 
     #[derive(Clone)]
     struct MapServiceArc {
-        pt: (f32, f32),
+        world_pt: (f32, f32),
         color: Hsla,
         active: bool,
         short_name: String,
@@ -2381,7 +2582,7 @@ pub fn route_global_map_chart(
     let mut service_arcs: Vec<MapServiceArc> = Vec::new();
     for (idx, svc) in report.services.iter().enumerate() {
         if let (Some(la), Some(lo)) = (svc.edge_lat, svc.edge_lon) {
-            let pt = project_pacific(la, lo);
+            let world_pt = project_pacific(la, lo);
             let color = route_service_color(&svc.id, idx, svc.severity);
             let active = selected.is_none() || selected == Some(svc.id.as_str());
             let short_name = svc
@@ -2405,7 +2606,7 @@ pub fn route_global_map_chart(
                     .unwrap_or_else(|| "--".to_string())
             );
             service_arcs.push(MapServiceArc {
-                pt,
+                world_pt,
                 color,
                 active,
                 short_name,
@@ -2415,22 +2616,34 @@ pub fn route_global_map_chart(
         }
     }
 
-    let waypoint_count = waypoints.len();
-    let has_entry_relay = proxy_entry_node.is_some();
-    let chain_segments = waypoint_count
-        + usize::from(has_entry_relay)
-        + usize::from(egress_pt.is_some())
-        + usize::from(!service_arcs.is_empty());
+    let direct_primary = show_direct_hops && !direct_waypoints.is_empty();
+    let chain_segments = underlay_waypoints.len()
+        + direct_waypoints.len()
+        + usize::from(proxy_entry_node.is_some())
+        + usize::from(egress_world.is_some())
+        + service_arcs.iter().filter(|a| a.active).count();
 
-    let waypoints_for_canvas: Vec<(f32, f32)> = waypoints.iter().map(|w| w.pt).collect();
-    let entry_pt_for_canvas: Option<(f32, f32)> = proxy_entry_node.as_ref().map(|(pt, _, _)| *pt);
+    let vp_zoom = viewport.zoom.clamp(1.0, 6.0);
+    let vp_cx = viewport.cx;
+    let vp_cy = viewport.cy;
+    let bounds_cell = Rc::clone(&viewport.bounds);
+
+    let underlay_for_canvas: Vec<(f32, f32)> =
+        underlay_waypoints.iter().map(|w| w.world_pt).collect();
+    let direct_for_canvas: Vec<(f32, f32)> = direct_waypoints.iter().map(|w| w.world_pt).collect();
+    let entry_for_canvas: Option<(f32, f32)> = proxy_entry_node.as_ref().map(|(pt, _, _)| *pt);
     let arcs_for_canvas = service_arcs.clone();
 
     let map_canvas = canvas(
-        |_, _, _| {},
+        move |bounds, _, _| {
+            bounds_cell.set(bounds);
+        },
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx: &mut App| {
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
+            if w <= 20.0 || h <= 20.0 {
+                return;
+            }
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
@@ -2452,23 +2665,39 @@ pub fn route_global_map_chart(
                 }
             }
 
-            // 2) 64x26 Pacific-centered dot-matrix continents
-            let dot_base: Hsla = rgb(0x283C54).into();
-            let dot_mid: Hsla = rgb(0x33607A).into();
-            let dot_lit: Hsla = rgb(0x46A3AE).into();
             let pad_x = 18.0f32;
             let pad_y = 18.0f32;
             let mw = (w - pad_x * 2.0).max(1.0);
             let mh = (h - pad_y * 2.0).max(1.0);
 
+            let to_xy = |(nx, ny): (f32, f32)| -> (f32, f32) {
+                let sx = (nx - vp_cx) * vp_zoom + 0.5;
+                let sy = (ny - vp_cy) * vp_zoom + 0.5;
+                (ox + pad_x + sx * mw, oy + pad_y + sy * mh)
+            };
+
+            // 2) 64x26 Pacific-centered dot-matrix continents (scaled with viewport zoom)
+            let dot_base: Hsla = rgb(0x283C54).into();
+            let dot_mid: Hsla = rgb(0x33607A).into();
+            let dot_lit: Hsla = rgb(0x46A3AE).into();
+            let dot_r = (1.7 + (vp_zoom - 1.0) * 0.25).min(2.6);
+
             for (r, &mask) in WORLD_DOT_MATRIX.iter().enumerate() {
                 if mask == 0 {
                     continue;
                 }
-                let py = oy + pad_y + (r as f32 / 25.0) * mh;
+                let ny = r as f32 / 25.0;
                 for c in 0..64usize {
                     if (mask & (1u64 << c)) != 0 {
-                        let px_x = ox + pad_x + (c as f32 / 63.0) * mw;
+                        let nx = c as f32 / 63.0;
+                        let (px_x, py) = to_xy((nx, ny));
+                        if px_x < ox - 6.0
+                            || px_x > ox + w + 6.0
+                            || py < oy - 6.0
+                            || py > oy + h + 6.0
+                        {
+                            continue;
+                        }
                         let col = if (20..=28).contains(&c) && (6..=15).contains(&r) {
                             dot_lit
                         } else if (40..=52).contains(&c) && (5..=11).contains(&r) {
@@ -2478,10 +2707,10 @@ pub fn route_global_map_chart(
                         };
                         window.paint_quad(quad(
                             Bounds::new(
-                                point(px(px_x - 1.7), px(py - 1.7)),
-                                size(px(3.4), px(3.4)),
+                                point(px(px_x - dot_r), px(py - dot_r)),
+                                size(px(dot_r * 2.0), px(dot_r * 2.0)),
                             ),
-                            px(1.7),
+                            px(dot_r),
                             col,
                             px(0.0),
                             gpui_kit::transparent_black(),
@@ -2491,59 +2720,97 @@ pub fn route_global_map_chart(
                 }
             }
 
-            let to_xy = |(nx, ny): (f32, f32)| -> (f32, f32) {
-                (ox + pad_x + nx * mw, oy + pad_y + ny * mh)
-            };
+            let p_local = to_xy(local_world);
+            let p_hub = egress_world.map(to_xy).unwrap_or(p_local);
+            let proxy_active = !direct_primary;
 
-            let p_local = to_xy(local_pt);
-            let p_hub = egress_pt.map(to_xy).unwrap_or(p_local);
-
-            // 3) Multi-hop underlay chain: Local -> MTR intermediate cities -> Proxy entry -> Egress
+            // 3) Proxy underlay & encrypted tunnel chain: Local -> underlay cities -> proxy entry -(dashed)-> egress
             let mut cursor = p_local;
-            for &wp in &waypoints_for_canvas {
+            for &wp in &underlay_for_canvas {
                 let p_wp = to_xy(wp);
-                if (cursor.0 - p_wp.0).abs() > 4.0 || (cursor.1 - p_wp.1).abs() > 4.0 {
-                    paint_map_arc(window, cursor, p_wp, 10.0, indigo, true);
-                }
+                paint_map_arc(window, cursor, p_wp, 10.0, indigo, proxy_active, false);
                 cursor = p_wp;
             }
-            if let Some(ep) = entry_pt_for_canvas {
+            if let Some(ep) = entry_for_canvas {
                 let p_entry = to_xy(ep);
-                if (cursor.0 - p_entry.0).abs() > 4.0 || (cursor.1 - p_entry.1).abs() > 4.0 {
-                    paint_map_arc(window, cursor, p_entry, 12.0, amber, true);
-                }
+                paint_map_arc(window, cursor, p_entry, 12.0, amber, proxy_active, false);
                 cursor = p_entry;
             }
-            if egress_pt.is_some()
-                && ((cursor.0 - p_hub.0).abs() > 4.0 || (cursor.1 - p_hub.1).abs() > 4.0)
-            {
-                let arc_col = if entry_pt_for_canvas.is_some() {
+            if egress_world.is_some() {
+                let arc_col = if entry_for_canvas.is_some() {
                     amber
                 } else {
                     teal
                 };
-                paint_map_arc(window, cursor, p_hub, 14.0, arc_col, true);
+                paint_map_arc(
+                    window,
+                    cursor,
+                    p_hub,
+                    14.0,
+                    arc_col,
+                    proxy_active,
+                    entry_for_canvas.is_some(),
+                );
             }
 
-            // 4) Egress -> Destination Service arcs
+            // 4) Egress -> Destination Service arcs (dashed: outbound routers inferred via public BGP / CDN)
             for (ix, arc) in arcs_for_canvas.iter().enumerate() {
-                let p_dst = to_xy(arc.pt);
+                let p_dst = to_xy(arc.world_pt);
                 let lift = 18.0 + (ix as f32) * 14.0;
-                paint_map_arc(window, p_hub, p_dst, lift, arc.color, arc.active);
-                paint_map_node(window, p_dst.0, p_dst.1, arc.color, false);
+                paint_map_arc(
+                    window,
+                    p_hub,
+                    p_dst,
+                    lift,
+                    arc.color,
+                    arc.active && !direct_primary,
+                    true,
+                );
+                paint_map_node(
+                    window,
+                    p_dst.0,
+                    p_dst.1,
+                    arc.color,
+                    arc.active && direct_primary,
+                );
             }
 
-            // 5) Draw intermediate MTR nodes, proxy entry relay, local & egress hub on top
-            for &wp in &waypoints_for_canvas {
+            // 5) Direct physical multi-hop chain (highlighted solid sky-blue arcs, e.g. Beijing -> HK -> SG)
+            if direct_primary {
+                let mut f_cur = p_local;
+                for (di, &wp) in direct_for_canvas.iter().enumerate() {
+                    let p_wp = to_xy(wp);
+                    paint_map_arc(
+                        window,
+                        f_cur,
+                        p_wp,
+                        12.0 + (di as f32) * 4.0,
+                        sky,
+                        true,
+                        false,
+                    );
+                    paint_map_node(
+                        window,
+                        p_wp.0,
+                        p_wp.1,
+                        sky,
+                        di + 1 == direct_for_canvas.len(),
+                    );
+                    f_cur = p_wp;
+                }
+            }
+
+            // 6) Draw underlay nodes, proxy entry, local & egress hub on top
+            for &wp in &underlay_for_canvas {
                 let p_wp = to_xy(wp);
                 paint_map_node(window, p_wp.0, p_wp.1, indigo, false);
             }
-            if let Some(ep) = entry_pt_for_canvas {
+            if let Some(ep) = entry_for_canvas {
                 let p_entry = to_xy(ep);
                 paint_map_node(window, p_entry.0, p_entry.1, amber, true);
             }
-            paint_map_node(window, p_local.0, p_local.1, rgb(0xF472B6).into(), false);
-            if egress_pt.is_some() {
+            paint_map_node(window, p_local.0, p_local.1, pink, false);
+            if egress_world.is_some() {
                 paint_map_node(window, p_hub.0, p_hub.1, teal, true);
             }
         },
@@ -2551,7 +2818,10 @@ pub fn route_global_map_chart(
     .size_full();
 
     let local_label = match (&report.local_geo.city, &report.local_geo.isp) {
-        (Some(c), Some(isp)) => format!("本机 · {c} ({isp})"),
+        (Some(c), Some(isp)) => format!(
+            "本机 · {c} ({})",
+            isp.split('·').next().unwrap_or(isp).trim()
+        ),
         (Some(c), None) => format!("本机 · {c}"),
         _ => "本机 · 本地网络".to_string(),
     };
@@ -2562,106 +2832,146 @@ pub fn route_global_map_chart(
     };
 
     let mut placed_labels: Vec<(f32, f32)> = Vec::new();
-    let local_lx = (local_pt.0 - 0.14).clamp(0.02, 0.72);
-    let local_ly = (local_pt.1 - 0.12).clamp(0.04, 0.74);
-    placed_labels.push((local_lx, local_ly));
+    let in_view = |sx: f32, sy: f32| (-0.04..=1.04).contains(&sx) && (-0.04..=1.04).contains(&sy);
 
     let mut container = div()
         .relative()
         .w_full()
-        .h(px(284.0))
+        .h(px(316.0))
         .rounded(px(14.0))
         .bg(dark_bg)
         .border_1()
         .border_color(dark_border)
         .overflow_hidden()
-        .child(div().absolute().inset_0().child(map_canvas))
-        // Local label pill (placed slightly upper-left of China node so it never collides with TW/HK below)
-        .child(
-            div()
-                .absolute()
-                .left(relative(local_lx))
-                .top(relative(local_ly))
-                .child(latency_pill(
-                    local_label,
-                    rgb(0xF472B6).into(),
-                    mono.clone(),
-                )),
-        );
+        .child(div().absolute().inset_0().child(map_canvas));
 
-    if let Some(ep) = egress_pt {
-        let ex = (ep.0 + 0.01).clamp(0.02, 0.76);
-        let ey = (ep.1 + 0.05).clamp(0.10, 0.74);
-        placed_labels.push((ex, ey));
+    // Local anchor badge
+    let (lsx, lsy) = viewport.world_to_screen(local_world.0, local_world.1);
+    if in_view(lsx, lsy) {
+        let lx = (lsx - 0.14).clamp(0.02, 0.72);
+        let ly = (lsy - 0.11).clamp(0.03, 0.74);
+        placed_labels.push((lx, ly));
         container = container.child(
             div()
                 .absolute()
-                .left(relative(ex))
-                .top(relative(ey))
-                .child(latency_pill(egress_label, teal, mono.clone())),
+                .left(relative(lx))
+                .top(relative(ly))
+                .child(latency_pill(local_label, pink, mono.clone())),
         );
     }
 
-    // Proxy entry / transit relay highlight pill
-    if let Some((pt, _, lbl)) = proxy_entry_node {
-        let mut rx = (pt.0 - 0.17).clamp(0.02, 0.72);
-        let mut ry = (pt.1 + 0.03).clamp(0.08, 0.74);
-        for &(px_old, py_old) in &placed_labels {
-            if (rx - px_old).abs() < 0.16 && (ry - py_old).abs() < 0.10 {
-                ry = (py_old + 0.105).min(0.76);
-                rx = (rx - 0.04).max(0.02);
-            }
+    // Egress hub badge
+    if let Some(ew) = egress_world {
+        let (esx, esy) = viewport.world_to_screen(ew.0, ew.1);
+        if in_view(esx, esy) {
+            let ex = (esx + 0.015).clamp(0.02, 0.76);
+            let ey = (esy + 0.05).clamp(0.08, 0.74);
+            placed_labels.push((ex, ey));
+            container = container.child(
+                div()
+                    .absolute()
+                    .left(relative(ex))
+                    .top(relative(ey))
+                    .child(latency_pill(egress_label, teal, mono.clone())),
+            );
         }
-        placed_labels.push((rx, ry));
-        container = container.child(
-            div()
-                .absolute()
-                .left(relative(rx))
-                .top(relative(ry))
-                .child(latency_pill(lbl, amber, mono.clone())),
-        );
     }
 
-    // Compact pills for up to 3 discovered MTR intermediate backbone cities (with collision avoidance)
-    for wp in waypoints.iter().take(3) {
-        let candidates = [
-            (
-                (wp.pt.0 - 0.12).clamp(0.02, 0.78),
-                (wp.pt.1 - 0.07).clamp(0.04, 0.76),
-            ),
-            (
-                (wp.pt.0 + 0.02).clamp(0.02, 0.78),
-                (wp.pt.1 - 0.07).clamp(0.04, 0.76),
-            ),
-            (
-                (wp.pt.0 - 0.12).clamp(0.02, 0.78),
-                (wp.pt.1 + 0.05).clamp(0.08, 0.76),
-            ),
-        ];
-        if let Some((wx, wy)) = candidates.into_iter().find(|&(cx, cy)| {
-            placed_labels
-                .iter()
-                .all(|&(ox, oy)| (cx - ox).abs() >= 0.13 || (cy - oy).abs() >= 0.085)
-        }) {
+    // Proxy entry / transit relay highlight badge
+    if let Some((pt, _, lbl)) = proxy_entry_node {
+        let (rsx, rsy) = viewport.world_to_screen(pt.0, pt.1);
+        if in_view(rsx, rsy) {
+            let mut rx = (rsx - 0.17).clamp(0.02, 0.72);
+            let mut ry = (rsy + 0.03).clamp(0.06, 0.74);
+            for &(px_old, py_old) in &placed_labels {
+                if (rx - px_old).abs() < 0.16 && (ry - py_old).abs() < 0.10 {
+                    ry = (py_old + 0.105).min(0.76);
+                    rx = (rx - 0.04).max(0.02);
+                }
+            }
+            placed_labels.push((rx, ry));
+            container = container.child(
+                div()
+                    .absolute()
+                    .left(relative(rx))
+                    .top(relative(ry))
+                    .child(latency_pill(lbl, amber, mono.clone())),
+            );
+        }
+    }
+
+    // Direct physical multi-hop badges (e.g. HK, SG) when viewing direct path
+    if direct_primary {
+        for (di, wp) in direct_waypoints.iter().enumerate().take(4) {
+            let (wsx, wsy) = viewport.world_to_screen(wp.world_pt.0, wp.world_pt.1);
+            if !in_view(wsx, wsy) {
+                continue;
+            }
+            let wx = (wsx + if di % 2 == 0 { 0.02 } else { -0.14 }).clamp(0.02, 0.78);
+            let mut wy = (wsy + if di % 2 == 0 { -0.08 } else { 0.04 }).clamp(0.04, 0.74);
+            for &(ox, oy) in &placed_labels {
+                if (wx - ox).abs() < 0.14 && (wy - oy).abs() < 0.09 {
+                    wy = (oy + 0.095).min(0.76);
+                }
+            }
             placed_labels.push((wx, wy));
             container = container.child(
                 div()
                     .absolute()
                     .left(relative(wx))
                     .top(relative(wy))
-                    .child(waypoint_pill(wp.label.clone(), indigo, mono.clone())),
+                    .child(latency_pill(wp.label.clone(), sky, mono.clone())),
             );
+        }
+    } else {
+        // Underlay intermediate backbone city pills (up to 3)
+        for wp in underlay_waypoints.iter().take(3) {
+            let (wsx, wsy) = viewport.world_to_screen(wp.world_pt.0, wp.world_pt.1);
+            if !in_view(wsx, wsy) {
+                continue;
+            }
+            let candidates = [
+                (
+                    (wsx - 0.12).clamp(0.02, 0.78),
+                    (wsy - 0.07).clamp(0.04, 0.76),
+                ),
+                (
+                    (wsx + 0.02).clamp(0.02, 0.78),
+                    (wsy - 0.07).clamp(0.04, 0.76),
+                ),
+                (
+                    (wsx - 0.12).clamp(0.02, 0.78),
+                    (wsy + 0.05).clamp(0.08, 0.76),
+                ),
+            ];
+            if let Some((wx, wy)) = candidates.into_iter().find(|&(cx, cy)| {
+                placed_labels
+                    .iter()
+                    .all(|&(ox, oy)| (cx - ox).abs() >= 0.13 || (cy - oy).abs() >= 0.085)
+            }) {
+                placed_labels.push((wx, wy));
+                container = container.child(
+                    div()
+                        .absolute()
+                        .left(relative(wx))
+                        .top(relative(wy))
+                        .child(waypoint_pill(wp.label.clone(), indigo, mono.clone())),
+                );
+            }
         }
     }
 
-    // Place crisp staggered destination node badges directly on the Pacific map!
+    // Destination service badges
     for arc in &service_arcs {
         if !arc.active {
             continue;
         }
-        let lx = (arc.pt.0 - 0.04).clamp(0.48, 0.78);
-        let mut ly = (arc.pt.1 - 0.08).clamp(0.05, 0.72);
-        // Prevent vertical label collisions when multiple services land in US West
+        let (dsx, dsy) = viewport.world_to_screen(arc.world_pt.0, arc.world_pt.1);
+        if !in_view(dsx, dsy) {
+            continue;
+        }
+        let lx = (dsx - 0.04).clamp(0.04, 0.78);
+        let mut ly = (dsy - 0.08).clamp(0.04, 0.72);
         for &(px_old, py_old) in &placed_labels {
             if (lx - px_old).abs() < 0.18 && (ly - py_old).abs() < 0.10 {
                 ly = (py_old + 0.105).min(0.74);
@@ -2677,39 +2987,32 @@ pub fn route_global_map_chart(
         ));
     }
 
-    // Bottom floating service edge summary badges
-    let mut bottom_pills = h_flex()
-        .absolute()
-        .bottom(px(10.0))
-        .left(px(14.0))
-        .right(px(14.0))
-        .justify_between()
-        .items_center()
-        .gap(px(8.0));
-
+    // Bottom floating summary + legend
     let mut svc_strip = h_flex().items_center().gap(px(6.0)).flex_wrap();
     for arc in service_arcs {
         svc_strip = svc_strip.child(latency_pill(arc.label, arc.color, mono.clone()));
     }
-    let map_caption = if waypoint_count > 0 || has_entry_relay {
-        format!(
-            "太平洋视角 · 实测 {chain_segments} 段地理多跳链路{}",
-            if has_entry_relay {
-                "（含中转入口）"
-            } else {
-                ""
-            }
-        )
-    } else {
-        "太平洋视角 · 实测本地/落地/源站地理链路".to_string()
-    };
-    bottom_pills = bottom_pills.child(svc_strip).child(
-        div()
-            .text_size(px(10.5))
-            .text_color(rgb(0x7D8CA2))
-            .whitespace_nowrap()
-            .child(map_caption),
+    let map_caption = format!(
+        "太平洋视角 · 缩放 {:.1}× · 共 {} 段路径（实线：实测跃点 · 虚线：加密隧道/BGP估算）",
+        vp_zoom,
+        chain_segments.max(1)
     );
+    let bottom_pills = h_flex()
+        .absolute()
+        .bottom(px(8.0))
+        .left(px(14.0))
+        .right(px(14.0))
+        .justify_between()
+        .items_center()
+        .gap(px(8.0))
+        .child(svc_strip)
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb(0x7D8CA2))
+                .whitespace_nowrap()
+                .child(map_caption),
+        );
 
     container.child(bottom_pills)
 }

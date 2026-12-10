@@ -32,7 +32,8 @@ use crate::collectors::probe::{
     probe_google_geo_location, read_body_prefix, short_transport_error,
 };
 use crate::model::{
-    GeoPoint, ProxyAudit, RouteHop, RouteTarget, RouteTopologyReport, ServiceRouteSummary, Severity,
+    BgpHopNode, BgpRouteHint, GeoPoint, ProxyAudit, RouteHop, RouteTarget, RouteTopologyReport,
+    ServiceRouteSummary, Severity,
 };
 
 #[cfg(target_os = "macos")]
@@ -731,6 +732,12 @@ fn native_mtr_probe_ttl(
     let mut reached = false;
     let mut buf = [0u8; 512];
 
+    // Stagger probe launch slightly by TTL to avoid tripping router ICMP Control Plane Policing (CoPP)
+    let stagger_ms = u64::from(ttl.saturating_sub(1)) * 18;
+    if stagger_ms > 0 {
+        std::thread::sleep(Duration::from_millis(stagger_ms));
+    }
+
     for round in 0..rounds {
         let seq = MTR_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut pkt = [0u8; 16];
@@ -794,7 +801,7 @@ fn native_mtr_probe_ttl(
             }
         }
         if round + 1 < rounds {
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(Duration::from_millis(95));
         }
     }
 
@@ -891,6 +898,11 @@ fn native_mtr_probe_ttl(
     let mut rtts: Vec<f64> = Vec::with_capacity(rounds as usize);
     let mut reached = false;
 
+    let stagger_ms = u64::from(ttl.saturating_sub(1)) * 18;
+    if stagger_ms > 0 {
+        std::thread::sleep(Duration::from_millis(stagger_ms));
+    }
+
     for round in 0..rounds {
         let mut reply_buf = [0u64; 32];
         let start = Instant::now();
@@ -927,7 +939,7 @@ fn native_mtr_probe_ttl(
             }
         }
         if round + 1 < rounds {
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(Duration::from_millis(95));
         }
     }
 
@@ -946,20 +958,14 @@ fn run_native_mtr(target: &str, bypass_iface: Option<&str>) -> Option<(Vec<Route
     #[cfg(target_os = "macos")]
     let (bypass_ifindex, engine_label) =
         match bypass_iface.and_then(|n| resolve_ifindex(n).map(|i| (n, i))) {
-            Some((name, idx)) => (
-                Some(idx),
-                format!("Rust 原生免提权 MTR (ICMP {name} · ×{ROUNDS} 并发 · 28 跳)"),
-            ),
-            None => (
-                None,
-                format!("Rust 原生免提权 MTR (ICMP · ×{ROUNDS} 并发 · 28 跳)"),
-            ),
+            Some((name, idx)) => (Some(idx), format!("物理网卡直连 ({name})")),
+            None => (None, "物理网卡直连".to_string()),
         };
 
     #[cfg(target_os = "windows")]
     let engine_label = {
         let _ = bypass_iface;
-        format!("Rust 原生免提权 MTR (IcmpSendEcho · ×{ROUNDS} 并发 · 28 跳)")
+        "物理网卡直连".to_string()
     };
 
     let raw_results: Vec<(u8, Option<String>, Vec<f64>, bool)> = std::thread::scope(|s| {
@@ -1280,7 +1286,7 @@ fn fetch_geo_point(proxy_url: Option<&str>) -> GeoPoint {
     GeoPoint::default()
 }
 
-/// Batch-enrich up to 32 unique public IPs in a single fast request.
+/// Batch-enrich up to 96 unique public IPs in a single fast request (ip-api batch limit is 100).
 fn batch_enrich_geo(ips: &[String], proxy_url: Option<&str>) -> HashMap<String, GeoPoint> {
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
@@ -1288,7 +1294,7 @@ fn batch_enrich_geo(ips: &[String], proxy_url: Option<&str>) -> HashMap<String, 
         let (is_priv, is_fake, _) = classify_hop_ip(ip);
         if !is_priv && !is_fake && seen.insert(ip.clone()) {
             unique.push(ip.clone());
-            if unique.len() >= 32 {
+            if unique.len() >= 96 {
                 break;
             }
         }
@@ -1353,8 +1359,100 @@ fn batch_enrich_geo(ips: &[String], proxy_url: Option<&str>) -> HashMap<String, 
     out
 }
 
-fn enrich_hops(hops: &mut [RouteHop], geo_map: &HashMap<String, GeoPoint>) {
+/// Great-circle distance in kilometers between two `(lat, lon)` points.
+pub(crate) fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const R: f64 = 6371.0;
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
+    2.0 * R * a.sqrt().min(1.0).asin()
+}
+
+fn is_same_slash16(a: &str, b: &str) -> bool {
+    let (Ok(va), Ok(vb)) = (a.parse::<Ipv4Addr>(), b.parse::<Ipv4Addr>()) else {
+        return false;
+    };
+    let oa = va.octets();
+    let ob = vb.octets();
+    oa[0] == ob[0] && oa[1] == ob[1]
+}
+
+/// Speed-of-light physical sanity guard: rejects impossible GeoIP coordinates
+/// such as corporate-borrowed public ranges (`11.x.x.x` -> Columbus US in 4 ms)
+/// or ISP headquarters centroid misattribution (`111.13.x.x` -> Guangzhou in 14 ms from Beijing).
+pub(crate) fn is_hop_physically_bogus(hop: &RouteHop, local_latlon: (f64, f64)) -> bool {
+    if hop.is_private || hop.is_fake_ip || hop.hop == 1 {
+        return true;
+    }
+    let (Some(la), Some(lo)) = (hop.lat, hop.lon) else {
+        return false;
+    };
+    if !la.is_finite() || !lo.is_finite() {
+        return true;
+    }
+    let dist = haversine_km(local_latlon.0, local_latlon.1, la, lo);
+    if let Some(rtt) = hop.best_ms.or(hop.rtt_ms) {
+        // Fiber round-trip physical lower bound is ~10 ms per 1,000 km (~200 km/ms one-way)
+        if dist > 2500.0 && rtt < 38.0 {
+            return true;
+        }
+        if dist > 1200.0 && rtt < 20.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect whether loss on hop `idx` is caused by intermediate router ICMP Control Plane
+/// Policing (rate-limiting) rather than real packet loss (downstream hops recover to <=5% loss).
+pub(crate) fn is_hop_rate_limited(hops: &[RouteHop], idx: usize) -> bool {
+    let Some(cur) = hops.get(idx) else {
+        return false;
+    };
+    let loss = cur
+        .loss_pct
+        .unwrap_or(if cur.ip.is_some() { 0.0 } else { 100.0 });
+    if loss <= 0.0 {
+        return false;
+    }
+    hops.iter()
+        .skip(idx + 1)
+        .any(|h| h.ip.is_some() && h.loss_pct.is_some_and(|l| l <= 5.0))
+}
+
+fn enrich_hops(
+    hops: &mut [RouteHop],
+    geo_map: &HashMap<String, GeoPoint>,
+    gateway_ip: Option<&str>,
+    local_latlon: (f64, f64),
+) {
     for h in hops.iter_mut() {
+        let matches_gw = gateway_ip.is_some_and(|gw| {
+            h.ip.as_deref()
+                .is_some_and(|ip| ip == gw || is_same_slash16(ip, gw))
+        });
+
+        // Hop #1 and gateway-subnet hops are always local/corporate LAN (never US DoD Columbus!)
+        if h.hop == 1 || matches_gw {
+            if h.ip.is_some() && !h.is_fake_ip {
+                h.is_private = true;
+                h.city = None;
+                h.country = None;
+                h.lat = None;
+                h.lon = None;
+                h.asn = Some("本机网关 / 企业内网".to_string());
+                if h.carrier_tag.is_none() || h.carrier_tag.as_deref() == Some("局域网") {
+                    h.carrier_tag = Some("企业内网".to_string());
+                }
+            }
+            continue;
+        }
+
+        if h.is_private || h.is_fake_ip {
+            continue;
+        }
+
         if let Some(ref ip) = h.ip
             && let Some(g) = geo_map.get(ip)
         {
@@ -1363,8 +1461,454 @@ fn enrich_hops(hops: &mut [RouteHop], geo_map: &HashMap<String, GeoPoint>) {
             h.lat = g.lat;
             h.lon = g.lon;
             h.asn = g.asn.clone().or_else(|| g.isp.clone());
+
+            // Apply physical speed-of-light sanity check against bogus GeoIP
+            if is_hop_physically_bogus(h, local_latlon) {
+                let dist = h
+                    .lat
+                    .zip(h.lon)
+                    .map(|(la, lo)| haversine_km(local_latlon.0, local_latlon.1, la, lo))
+                    .unwrap_or(0.0);
+                let rtt = h.best_ms.or(h.rtt_ms).unwrap_or(999.0);
+                if dist > 2500.0 && rtt < 38.0 {
+                    // Corporate-borrowed public IP space (e.g. 11.x / 30.x)
+                    h.is_private = true;
+                    h.city = None;
+                    h.country = None;
+                    h.lat = None;
+                    h.lon = None;
+                    h.asn = Some("企业内网 / 私有借用段".to_string());
+                    h.carrier_tag = Some("企业内网".to_string());
+                } else {
+                    // ISP headquarters centroid misattribution (e.g. 14ms Beijing mobile tagged as Guangzhou)
+                    h.city = Some("运营商骨干 (本地汇聚)".to_string());
+                    h.lat = None;
+                    h.lon = None;
+                }
+            }
         }
     }
+}
+
+pub(crate) const BGP_DISCLAIMER: &str = "基于公开 BGP 路由表推演，仅反映运营商层级互联关系，可能与代理服务器实际出站路由不同，仅供参考。";
+
+pub(crate) fn extract_asn_number(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("AS")
+        .or_else(|| trimmed.strip_prefix("as"))
+        .unwrap_or(trimmed);
+    let digits: String = stripped
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+pub(crate) fn asn_friendly_name(asn_num: &str) -> Option<&'static str> {
+    match asn_num {
+        "3462" => Some("中华电信 HiNet"),
+        "4766" => Some("韩国电信 KT"),
+        "9318" => Some("韩国 SK Broadband"),
+        "3786" => Some("韩国 LG U+"),
+        "2516" => Some("日本 KDDI"),
+        "2497" => Some("日本 IIJ"),
+        "4713" => Some("日本 NTT OCN"),
+        "18106" => Some("新加坡 ViewQwest"),
+        "7473" => Some("新加坡 Singtel"),
+        "4515" => Some("香港 HKT / PCCW"),
+        "9304" => Some("香港 HGC"),
+        "20473" => Some("Vultr (Constant Co.)"),
+        "14061" => Some("DigitalOcean"),
+        "24940" => Some("Hetzner Online"),
+        "2914" => Some("NTT Communications"),
+        "3356" => Some("Lumen / Level3"),
+        "1299" => Some("Arelion / Telia"),
+        "174" => Some("Cogent Communications"),
+        "6939" => Some("Hurricane Electric"),
+        "3491" => Some("PCCW Global"),
+        "6453" => Some("TATA Communications"),
+        "3257" => Some("GTT Communications"),
+        "6762" => Some("Telecom Italia Sparkle"),
+        "13335" => Some("Cloudflare"),
+        "15169" => Some("Google LLC"),
+        "8075" => Some("Microsoft / GitHub"),
+        "399358" => Some("Anthropic PBC"),
+        "16509" => Some("Amazon AWS"),
+        "54113" => Some("Fastly"),
+        "20940" => Some("Akamai"),
+        "4134" => Some("中国电信 163"),
+        "4809" => Some("中国电信 CN2"),
+        "4837" => Some("中国联通 169"),
+        "9929" => Some("中国联通 A网 9929"),
+        "9808" => Some("中国移动骨干"),
+        "58453" => Some("中国移动国际 CMI"),
+        _ => None,
+    }
+}
+
+/// Parse RIPEstat `asn-neighbours` JSON into `(asn_digits, relation_type)` pairs.
+pub(crate) fn parse_ripestat_neighbours(raw: &str) -> Vec<(String, String)> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .get("data")
+        .and_then(|d| d.get("neighbours"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len().min(1024));
+    for item in arr {
+        let asn_opt = item
+            .get("asn")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.to_string())
+            .or_else(|| {
+                item.get("asn")
+                    .and_then(|v| v.as_str())
+                    .and_then(extract_asn_number)
+            });
+        let rel = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("uncertain")
+            .to_string();
+        if let Some(a) = asn_opt {
+            out.push((a, rel));
+        }
+    }
+    out
+}
+
+type BgpLgPath = (String, Vec<String>);
+
+/// Parse RIPEstat `looking-glass` JSON into `(rrc_location, deduplicated_as_path)` entries.
+pub(crate) fn parse_ripestat_looking_glass(raw: &str) -> Vec<BgpLgPath> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(rrcs) = val
+        .get("data")
+        .and_then(|d| d.get("rrcs"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rrc in rrcs {
+        let loc = rrc
+            .get("location")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(peers) = rrc.get("peers").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for p in peers {
+            let Some(path_str) = p.get("as_path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let mut dedup: Vec<String> = Vec::new();
+            for tok in path_str.split_whitespace() {
+                if let Some(num) = extract_asn_number(tok)
+                    && dedup.last().map(String::as_str) != Some(num.as_str())
+                {
+                    dedup.push(num);
+                }
+            }
+            if !dedup.is_empty() {
+                out.push((loc.clone(), dedup));
+            }
+        }
+    }
+    out
+}
+
+fn fetch_ripestat_neighbours(asn_num: &str, proxy_url: Option<&str>) -> Vec<(String, String)> {
+    let agent = build_agent(proxy_url, 4);
+    let url = format!("https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS{asn_num}");
+    if let Ok(resp) = agent
+        .get(&url)
+        .set("User-Agent", "NetworkDoctor-BgpProbe/0.3")
+        .call()
+        && let Ok(raw) = resp.into_string()
+    {
+        return parse_ripestat_neighbours(&raw);
+    }
+    Vec::new()
+}
+
+fn fetch_ripestat_looking_glass(target_ip: &str, proxy_url: Option<&str>) -> Vec<BgpLgPath> {
+    let agent = build_agent(proxy_url, 4);
+    let url = format!("https://stat.ripe.net/data/looking-glass/data.json?resource={target_ip}");
+    if let Ok(resp) = agent
+        .get(&url)
+        .set("User-Agent", "NetworkDoctor-BgpProbe/0.3")
+        .call()
+        && let Ok(raw) = resp.into_string()
+    {
+        return parse_ripestat_looking_glass(&raw);
+    }
+    Vec::new()
+}
+
+fn known_target_asn(id: &str, host: &str) -> Option<&'static str> {
+    let h = host.to_ascii_lowercase();
+    if id == "antigravity" || h.contains("google") {
+        Some("15169")
+    } else if id == "claude" || h.contains("anthropic") {
+        Some("399358")
+    } else if id == "codex" || h.contains("openai") || h.contains("cloudflare") {
+        Some("13335")
+    } else if h.contains("github") {
+        Some("8075")
+    } else {
+        None
+    }
+}
+
+fn rrc_matches_egress_region(rrc_loc: &str, egress_cc: Option<&str>) -> bool {
+    let l = rrc_loc.to_ascii_lowercase();
+    match egress_cc.unwrap_or("").to_ascii_uppercase().as_str() {
+        "TW" | "HK" | "MO" | "SG" | "JP" | "KR" | "CN" | "MY" | "TH" | "AU" => {
+            l.contains("singapore")
+                || l.contains("tokyo")
+                || l.contains("hong kong")
+                || l.contains("sydney")
+        }
+        "US" | "CA" => {
+            l.contains("palo alto")
+                || l.contains("san jose")
+                || l.contains("new york")
+                || l.contains("miami")
+                || l.contains("seattle")
+        }
+        "GB" | "DE" | "NL" | "FR" | "CH" | "SE" => {
+            l.contains("frankfurt")
+                || l.contains("london")
+                || l.contains("amsterdam")
+                || l.contains("zurich")
+        }
+        _ => true,
+    }
+}
+
+/// Infer an operator-level public BGP AS-Path from the user's dynamic egress node (any country/ASN)
+/// to a target service. Explicitly tagged with a disclaimer because actual proxy outbound routing may differ.
+pub(crate) fn infer_bgp_route_hint(
+    egress_geo: &GeoPoint,
+    svc: &ServiceRouteSummary,
+    egress_nbrs: &[(String, String)],
+    lg_paths: &[(String, Vec<String>)],
+    target_asn_hint: Option<&str>,
+) -> Option<BgpRouteHint> {
+    let src_asn_num = egress_geo.asn.as_deref().and_then(extract_asn_number)?;
+    let src_asn = format!("AS{src_asn_num}");
+    let src_name = asn_friendly_name(&src_asn_num)
+        .map(str::to_string)
+        .or_else(|| egress_geo.isp.clone())
+        .unwrap_or_else(|| src_asn.clone());
+    let src_city_label = match (&egress_geo.city, &egress_geo.country) {
+        (Some(c), Some(cc)) => format!("{c} ({cc})"),
+        (None, Some(cc)) => cc.clone(),
+        (Some(c), None) => c.clone(),
+        _ => "当前落地".to_string(),
+    };
+    let source_label = format!("{src_city_label} ({src_asn})");
+
+    // Determine target origin ASN (prefer live Looking Glass origin, fallback to GeoIP ASN or well-known service ASN)
+    let origin_from_lg = lg_paths.first().and_then(|(_, p)| p.last()).cloned();
+    let dst_asn_num = origin_from_lg
+        .or_else(|| target_asn_hint.and_then(extract_asn_number))
+        .or_else(|| known_target_asn(&svc.id, &svc.host).map(str::to_string))?;
+    let dst_asn = format!("AS{dst_asn_num}");
+    let dst_name = asn_friendly_name(&dst_asn_num)
+        .map(str::to_string)
+        .unwrap_or_else(|| svc.name.clone());
+
+    let nbr_set: HashSet<&str> = egress_nbrs.iter().map(|(a, _)| a.as_str()).collect();
+    let uses_cf_edge = svc
+        .cdn_pop
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_uppercase().starts_with("CF-"))
+        || lg_paths
+            .iter()
+            .take(12)
+            .any(|(_, p)| p.iter().any(|a| a == "13335"));
+
+    let mut hops = vec![BgpHopNode {
+        asn: src_asn.clone(),
+        name: src_name,
+        role: "当前落地".to_string(),
+        city: Some(src_city_label),
+    }];
+
+    // Strategy 1: Exact hit in RIPEstat Looking Glass containing egress ASN
+    if let Some((rrc_loc, path)) = lg_paths
+        .iter()
+        .find(|(_, p)| p.iter().any(|a| a == &src_asn_num))
+        && let Some(pos) = path.iter().position(|a| a == &src_asn_num)
+    {
+        for asn_n in path.iter().skip(pos + 1).take(4) {
+            let is_last = asn_n == path.last().unwrap_or(asn_n);
+            let role = if is_last {
+                "目标源站"
+            } else if asn_n == "13335" {
+                "边缘 CDN"
+            } else {
+                "国际骨干 (公开表)"
+            };
+            hops.push(BgpHopNode {
+                asn: format!("AS{asn_n}"),
+                name: asn_friendly_name(asn_n)
+                    .unwrap_or("国际转接网络")
+                    .to_string(),
+                role: role.to_string(),
+                city: if is_last { svc.edge_city.clone() } else { None },
+            });
+        }
+        return Some(BgpRouteHint {
+            source_asn: src_asn,
+            source_label,
+            target_asn: dst_asn,
+            match_type: "公开 BGP 路由表精确命中".to_string(),
+            rrc_location: if rrc_loc.is_empty() {
+                "RIPEstat Looking Glass".to_string()
+            } else {
+                format!("RIPEstat · {rrc_loc}")
+            },
+            disclaimer: BGP_DISCLAIMER.to_string(),
+            hops,
+        });
+    }
+
+    // Strategy 2: Direct public peering between egress ASN and target (or Cloudflare edge)
+    if src_asn_num == dst_asn_num {
+        return None;
+    }
+    if nbr_set.contains(dst_asn_num.as_str()) {
+        hops.push(BgpHopNode {
+            asn: dst_asn.clone(),
+            name: dst_name,
+            role: "目标源站 (公开直连对等)".to_string(),
+            city: svc.edge_city.clone().or_else(|| svc.cdn_pop.clone()),
+        });
+        return Some(BgpRouteHint {
+            source_asn: src_asn.clone(),
+            source_label,
+            target_asn: dst_asn,
+            match_type: "公开直连对等 (Peering)".to_string(),
+            rrc_location: format!("RIPEstat · {src_asn} 公开邻接表"),
+            disclaimer: BGP_DISCLAIMER.to_string(),
+            hops,
+        });
+    }
+    if uses_cf_edge && nbr_set.contains("13335") {
+        hops.push(BgpHopNode {
+            asn: "AS13335".to_string(),
+            name: "Cloudflare".to_string(),
+            role: "边缘 CDN (公开直连)".to_string(),
+            city: svc.cdn_pop.clone(),
+        });
+        if dst_asn_num != "13335" {
+            hops.push(BgpHopNode {
+                asn: dst_asn.clone(),
+                name: dst_name,
+                role: "目标源站".to_string(),
+                city: svc.edge_city.clone(),
+            });
+        }
+        return Some(BgpRouteHint {
+            source_asn: src_asn.clone(),
+            source_label,
+            target_asn: dst_asn,
+            match_type: "公开直连对等 (Peering)".to_string(),
+            rrc_location: format!("RIPEstat · {src_asn} 邻接表 (直连 AS13335)"),
+            disclaimer: BGP_DISCLAIMER.to_string(),
+            hops,
+        });
+    }
+
+    // Strategy 3: Intersect egress ASN's known Tier-1 transit upstreams with regional Looking Glass paths
+    const TIER1_UPSTREAMS: [&str; 8] = [
+        "2914", "3356", "1299", "174", "6939", "3491", "6453", "3257",
+    ];
+    let regional_lg: Vec<&(String, Vec<String>)> = lg_paths
+        .iter()
+        .filter(|(loc, _)| rrc_matches_egress_region(loc, egress_geo.country.as_deref()))
+        .collect();
+    let shared_transit = TIER1_UPSTREAMS.iter().copied().find(|&t1| {
+        nbr_set.contains(t1) && regional_lg.iter().any(|(_, p)| p.iter().any(|a| a == t1))
+    });
+    let fallback_transit = shared_transit.or_else(|| {
+        TIER1_UPSTREAMS
+            .iter()
+            .copied()
+            .find(|&t1| nbr_set.contains(t1))
+    });
+
+    if let Some(t1) = fallback_transit {
+        hops.push(BgpHopNode {
+            asn: format!("AS{t1}"),
+            name: asn_friendly_name(t1)
+                .unwrap_or("国际 Tier-1 骨干")
+                .to_string(),
+            role: "国际骨干转接 (估算)".to_string(),
+            city: Some("跨国/跨洋骨干".to_string()),
+        });
+    }
+    if uses_cf_edge && dst_asn_num != "13335" {
+        hops.push(BgpHopNode {
+            asn: "AS13335".to_string(),
+            name: "Cloudflare".to_string(),
+            role: "边缘 CDN".to_string(),
+            city: svc.cdn_pop.clone(),
+        });
+    }
+    hops.push(BgpHopNode {
+        asn: dst_asn.clone(),
+        name: dst_name,
+        role: "目标源站".to_string(),
+        city: svc.edge_city.clone().or_else(|| svc.cdn_pop.clone()),
+    });
+
+    let (match_type, rrc_location) = if shared_transit.is_some() {
+        let rrc_loc = regional_lg
+            .first()
+            .map(|(l, _)| l.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("区域 RRC");
+        (
+            "公开 BGP 骨干推演".to_string(),
+            format!("RIPEstat · {src_asn} 邻接表 + {rrc_loc}"),
+        )
+    } else if !egress_nbrs.is_empty() {
+        (
+            "公开上游骨干推演".to_string(),
+            format!("RIPEstat · {src_asn} 公开邻接表"),
+        )
+    } else {
+        (
+            "公开互联参考（路由表暂不可达）".to_string(),
+            "本地 ASN 基础映射".to_string(),
+        )
+    };
+
+    Some(BgpRouteHint {
+        source_asn: src_asn,
+        source_label,
+        target_asn: dst_asn,
+        match_type,
+        rrc_location,
+        disclaimer: BGP_DISCLAIMER.to_string(),
+        hops,
+    })
 }
 
 fn extract_proxy_port(proxy_url: Option<&str>) -> Option<u16> {
@@ -1863,6 +2407,15 @@ fn probe_single_target(
         (None, None) => None,
     };
 
+    // If physical direct hop trace reached the real target IP (or final hop), capture direct RTT for smart optimization tips
+    let direct_ms = direct_ms.or_else(|| {
+        let target_ip = real_ip.as_deref()?;
+        hops.iter()
+            .rev()
+            .find(|h| h.ip.as_deref() == Some(target_ip))
+            .and_then(|h| h.best_ms.or(h.rtt_ms))
+    });
+
     (
         ServiceRouteSummary {
             id: target.id.clone(),
@@ -1890,6 +2443,7 @@ fn probe_single_target(
             severity,
             trace_engine,
             hops,
+            bgp_as_path: None,
         },
         real_ip,
     )
@@ -1898,7 +2452,7 @@ fn probe_single_target(
 /// Collect end-to-end route topology across built-in AI services and user-added custom domains.
 pub fn collect_route_topology(
     proxy: &ProxyAudit,
-    _gateway_ip: Option<&str>,
+    gateway_ip: Option<&str>,
     phys_iface: Option<&str>,
     targets: &[RouteTarget],
 ) -> RouteTopologyReport {
@@ -1912,9 +2466,7 @@ pub fn collect_route_topology(
         None
     };
 
-    // Phase 1: Parallel egress GeoIP, domestic local direct GeoIP, Google GL, and physical MTR trace
-    // When a proxy entry/relay IP is detected, trace directly to THAT entry server over physical `en0`
-    // so we reveal every real domestic/cross-border backbone hop leading into the proxy tunnel!
+    // Phase 1: Parallel egress GeoIP, domestic local direct GeoIP, Google GL, and physical hop trace
     let (egress_geo, domestic_geo, direct_geo, google_gl, (mut underlay_hops, trace_engine)) =
         std::thread::scope(|s| {
             let p_ref = proxy_url.as_deref();
@@ -1944,7 +2496,7 @@ pub fn collect_route_topology(
                 h_gl.join().ok().flatten(),
                 h_trace
                     .join()
-                    .unwrap_or_else(|_| (Vec::new(), "traceroute".to_string())),
+                    .unwrap_or_else(|_| (Vec::new(), "物理网卡直连".to_string())),
             )
         });
 
@@ -1971,22 +2523,31 @@ pub fn collect_route_topology(
             lon: Some(121.47),
         }
     };
+    let local_latlon = (
+        local_geo.lat.unwrap_or(31.23),
+        local_geo.lon.unwrap_or(121.47),
+    );
 
-    // Phase 2: Probe all targets (Antigravity, Claude, Codex + user custom domains) concurrently
-    let target_results: Vec<(ServiceRouteSummary, Option<String>)> = std::thread::scope(|s| {
-        let p_ref = proxy_url.as_deref();
-        let gl_ref = google_gl.as_deref();
-        let eg_ref = &egress_geo;
-        let handles: Vec<_> = targets
-            .iter()
-            .map(|t| {
-                s.spawn(move || {
-                    probe_single_target(t, p_ref, tun_iface, phys_iface, gl_ref, eg_ref)
+    // Phase 2: Probe targets in paced batches of 2 so concurrent ICMP probes do not trigger firewall CoPP
+    let mut target_results: Vec<(ServiceRouteSummary, Option<String>)> =
+        Vec::with_capacity(targets.len());
+    for chunk in targets.chunks(2) {
+        let batch: Vec<(ServiceRouteSummary, Option<String>)> = std::thread::scope(|s| {
+            let p_ref = proxy_url.as_deref();
+            let gl_ref = google_gl.as_deref();
+            let eg_ref = &egress_geo;
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|t| {
+                    s.spawn(move || {
+                        probe_single_target(t, p_ref, tun_iface, phys_iface, gl_ref, eg_ref)
+                    })
                 })
-            })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        target_results.extend(batch);
+    }
 
     let mut services: Vec<ServiceRouteSummary> = Vec::with_capacity(target_results.len());
     let mut service_real_ips: Vec<Option<String>> = Vec::with_capacity(target_results.len());
@@ -1995,13 +2556,22 @@ pub fn collect_route_topology(
         service_real_ips.push(rip);
     }
 
-    // Phase 3: Batch-enrich proxy entry IP + all discovered public hop IPs + custom target real IPs
+    // Phase 3: Batch-enrich proxy entry IP + all public hop IPs (skipping hop #1 and gateway subnet) + real target IPs
     let mut hop_ips = Vec::new();
     if let Some(ref eip) = proxy_entry_ip {
         hop_ips.push(eip.clone());
     }
+    let skip_lan_hop = |h: &RouteHop| -> bool {
+        h.hop == 1
+            || gateway_ip.is_some_and(|gw| {
+                h.ip.as_deref()
+                    .is_some_and(|ip| ip == gw || is_same_slash16(ip, gw))
+            })
+    };
     for h in &underlay_hops {
-        if let Some(ref ip) = h.ip {
+        if !skip_lan_hop(h)
+            && let Some(ref ip) = h.ip
+        {
             hop_ips.push(ip.clone());
         }
     }
@@ -2010,15 +2580,17 @@ pub fn collect_route_topology(
             hop_ips.push(ip.clone());
         }
         for h in &svc.hops {
-            if let Some(ref ip) = h.ip {
+            if !skip_lan_hop(h)
+                && let Some(ref ip) = h.ip
+            {
                 hop_ips.push(ip.clone());
             }
         }
     }
     let geo_map = batch_enrich_geo(&hop_ips, proxy_url.as_deref());
-    enrich_hops(&mut underlay_hops, &geo_map);
+    enrich_hops(&mut underlay_hops, &geo_map, gateway_ip, local_latlon);
     for (svc, rip) in services.iter_mut().zip(service_real_ips.iter()) {
-        enrich_hops(&mut svc.hops, &geo_map);
+        enrich_hops(&mut svc.hops, &geo_map, gateway_ip, local_latlon);
         // For custom targets without an IATA POP, refine destination coords from real IP GeoIP (if not colocated with egress)
         if !svc.builtin
             && svc
@@ -2044,6 +2616,47 @@ pub fn collect_route_topology(
                 svc.edge_lat = Some(la);
                 svc.edge_lon = Some(lo);
             }
+        }
+    }
+
+    // Phase 4: Dynamic public BGP AS-Path inference from the user's current egress ASN (any country: TW/KR/US/JP/EU...)
+    if let Some(egress_asn_num) = egress_geo.asn.as_deref().and_then(extract_asn_number) {
+        let p_ref = proxy_url.as_deref();
+        let (egress_nbrs, lg_per_svc): (Vec<(String, String)>, Vec<Vec<BgpLgPath>>) =
+            std::thread::scope(|s| {
+                let asn_ref = egress_asn_num.as_str();
+                let h_nbrs = s.spawn(move || fetch_ripestat_neighbours(asn_ref, p_ref));
+                let lg_handles: Vec<_> = service_real_ips
+                    .iter()
+                    .map(|rip| {
+                        let ip_opt = rip.clone();
+                        s.spawn(move || {
+                            ip_opt
+                                .as_deref()
+                                .map(|ip| fetch_ripestat_looking_glass(ip, p_ref))
+                                .unwrap_or_default()
+                        })
+                    })
+                    .collect();
+                let nbrs = h_nbrs.join().unwrap_or_default();
+                let lgs = lg_handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect();
+                (nbrs, lgs)
+            });
+
+        for ((svc, rip), lg_paths) in services
+            .iter_mut()
+            .zip(service_real_ips.iter())
+            .zip(lg_per_svc.iter())
+        {
+            let target_asn_hint = rip
+                .as_deref()
+                .and_then(|ip| geo_map.get(ip))
+                .and_then(|g| g.asn.as_deref());
+            svc.bgp_as_path =
+                infer_bgp_route_hint(&egress_geo, svc, &egress_nbrs, lg_paths, target_asn_hint);
         }
     }
 

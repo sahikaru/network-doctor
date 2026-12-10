@@ -48,6 +48,29 @@
   pre { background: var(--card2); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; color: #cbd5e1; margin-top: 8px; }
   .ver-badge { position: fixed; right: 16px; bottom: 12px; z-index: 20; padding: 4px 10px; border-radius: 8px; background: rgba(18,26,42,.86); border: 1px solid var(--border); color: var(--muted); font-size: 12px; cursor: pointer; backdrop-filter: blur(8px); }
   .ver-badge:hover { color: var(--fg); border-color: var(--accent); }
+  .btn.sm { padding: 4px 9px; font-size: 12px; }
+  .btn.active-pill { background: rgba(59,130,246,.22); border-color: var(--accent); color: #93c5fd; }
+  .map-stage { position: relative; background: #070B12; border: 1px solid #1B2433; border-radius: 14px; overflow: hidden; user-select: none; }
+  .map-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 14px 8px; border-bottom: 1px solid rgba(27,36,51,.8); }
+  .map-viewport { width: 100%; height: 340px; cursor: grab; display: block; touch-action: none; }
+  .map-viewport.dragging { cursor: grabbing; }
+  .map-legend { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 14px 10px; border-top: 1px solid rgba(27,36,51,.8); font-size: 11.5px; color: var(--muted); }
+  .legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .legend-dash { display: inline-block; width: 16px; border-top: 2px dashed #f5b454; margin-right: 4px; vertical-align: middle; }
+  .badge.Muted { background: rgba(148,163,184,.14); color: #94a3b8; }
+  .callout { padding: 10px 12px; border-radius: 10px; font-size: 12.5px; margin-bottom: 10px; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .callout.info { background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.32); color: #bae6fd; }
+  .callout.good { background: rgba(34,197,94,.11); border: 1px solid rgba(34,197,94,.36); color: #bbf7d0; }
+  .callout.warn { background: rgba(245,158,11,.10); border: 1px solid rgba(245,158,11,.36); color: #fde68a; }
+  .hop-group-row { background: rgba(30,41,59,.45); cursor: pointer; }
+  .hop-group-row:hover { background: rgba(51,65,85,.55); }
+  .tunnel-row td { color: #f5b454; border-top: 1px dashed rgba(245,180,84,.45); background: rgba(245,180,84,.06); }
+  .bgp-panel { margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: rgba(11,16,27,.72); border: 1px dashed rgba(139,156,255,.38); }
+  .bgp-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .bgp-node { padding: 8px 11px; border-radius: 10px; background: #0D1420; border: 1px solid rgba(139,156,255,.42); min-width: 155px; }
+  .bgp-node.egress { border-color: rgba(45,212,191,.65); background: #0C1D1D; }
+  .bgp-node.target { border-color: rgba(245,180,84,.65); }
+  .bgp-arrow { color: #8B9CFF; font-weight: 700; font-size: 14px; }
 </style>
 </head>
 <body>
@@ -119,24 +142,81 @@
 
   <section id="tab-route" class="tab">
     <div class="card">
-      <h3>全链路路由拓扑 · AI 服务 & 自定义域名 <button class="btn primary" id="route-trace-btn" onclick="act('/api/route/trace')">立即探测全链路</button></h3>
-      <div class="form-row" style="margin-bottom:12px;">
+      <h3>
+        <span>全链路路由拓扑 · AI 服务 &amp; 自定义域名</span>
+        <span style="display:flex;gap:8px;align-items:center;">
+          <span class="muted mono" id="route-last-run"></span>
+          <button class="btn primary" id="route-trace-btn" onclick="act('/api/route/trace')">立即探测全链路</button>
+        </span>
+      </h3>
+      <div class="form-row" style="margin-top:0;margin-bottom:10px;align-items:center;">
         <input id="route-host-input" placeholder="输入任意域名或 URL（如 github.com / cursor.com）" style="min-width:260px;" />
-        <button class="btn primary" onclick="addRouteTarget()">添加并探测</button>
-        <button class="btn" onclick="quickRouteTarget('GitHub','github.com')">+ GitHub</button>
-        <button class="btn" onclick="quickRouteTarget('Cursor','cursor.com')">+ Cursor</button>
+        <button class="btn primary sm" onclick="addRouteTarget()">添加并探测</button>
+        <button class="btn sm" onclick="quickRouteTarget('GitHub','github.com')">+ GitHub</button>
+        <button class="btn sm" onclick="quickRouteTarget('Cursor','cursor.com')">+ Cursor</button>
+        <button class="btn sm" onclick="quickRouteTarget('Cloudflare','www.cloudflare.com')">+ Cloudflare</button>
       </div>
-      <div id="route-kpi" class="grid g3" style="margin-bottom:12px;"></div>
+      <div id="route-focus-bar" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+      <div id="route-kpi" class="grid g3" style="margin-bottom:14px;"></div>
+
       <div style="background:#070B12;border:1px solid #1B2433;border-radius:14px;padding:12px;margin-bottom:14px;">
-        <div class="muted" style="margin-bottom:6px;">一张图看全貌 · 端到端流量走向（本机真实位置 → 网关/代理 → 海外落地 → 目标服务边缘/源站）</div>
+        <div class="muted" style="margin-bottom:6px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+          <span>一张图看全貌 · 端到端流量走向（点击右侧任意服务卡片可聚焦其逐跳路径与 BGP 骨干估算）</span>
+          <span id="route-flow-hint" class="mono"></span>
+        </div>
         <svg id="route-flow-svg" viewBox="0 0 920 260" style="width:100%;height:260px;display:block;"></svg>
       </div>
+
+      <div class="map-stage" style="margin-bottom:14px;">
+        <div class="map-toolbar">
+          <div>
+            <strong style="font-size:13.5px;color:var(--fg);">全球链路一览 · 可缩放地理路径</strong>
+            <span class="muted" id="route-map-subtitle" style="margin-left:8px;">滚轮缩放 · 拖拽平移 · 自动适配任意落地国家/地区</span>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+            <button class="btn sm" id="map-preset-world" onclick="setMapPreset('world')">全球</button>
+            <button class="btn sm" id="map-preset-egress" onclick="setMapPreset('egress')">聚焦落地区</button>
+            <button class="btn sm" id="map-preset-local_egress" onclick="setMapPreset('local_egress')">本机→落地</button>
+            <button class="btn sm" id="map-preset-pacific" onclick="setMapPreset('pacific')">跨太平洋</button>
+            <button class="btn sm" onclick="zoomMap(1/1.35)" title="缩小">−</button>
+            <button class="btn sm mono" id="map-zoom-label" onclick="setMapPreset('world')" title="点击重置缩放">1.0×</button>
+            <button class="btn sm" onclick="zoomMap(1.35)" title="放大">+</button>
+          </div>
+        </div>
+        <svg id="route-map-svg" class="map-viewport" viewBox="0 0 960 360"></svg>
+        <div class="map-legend">
+          <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
+            <span><i class="legend-dot" style="background:#F472B6;"></i>本机位置</span>
+            <span><i class="legend-dot" style="background:#38BDF8;"></i>实测中继城市</span>
+            <span><i class="legend-dot" style="background:#F5B454;"></i>代理中转入口</span>
+            <span><i class="legend-dot" style="background:#2DD4BF;"></i>海外落地节点</span>
+            <span><i class="legend-dash"></i>加密隧道 / 公开 BGP 估算（非实测逐跳）</span>
+          </div>
+          <span id="route-map-caption" class="mono">太平洋视角</span>
+        </div>
+      </div>
+
       <div id="route-svc-table"></div>
     </div>
+
     <div class="card" style="margin-top:14px;">
-      <h3>纯 Rust 原生免提权 MTR 逐跳路由追踪 <span class="muted" id="route-backbone-label">--</span></h3>
-      <table><thead><tr><th>Hop</th><th>跃点 IP</th><th>城市 / 地区</th><th>ASN / 运营商</th><th>线路标签</th><th>Loss%</th><th>Avg (Best/Wrst · ±StDev)</th></tr></thead>
-      <tbody id="route-hops-tbody"></tbody></table>
+      <h3>
+        <span id="route-hops-title">逐跳路由明细</span>
+        <span style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <span id="route-path-switch" style="display:flex;gap:5px;flex-wrap:wrap;"></span>
+          <button class="btn sm" id="route-collapse-btn" onclick="toggleHopCollapse()">按城市折叠</button>
+          <span class="muted" id="route-backbone-label">--</span>
+        </span>
+      </h3>
+      <div id="route-advice-box"></div>
+      <div id="route-hops-note" class="callout info" style="display:none;"></div>
+      <table>
+        <thead>
+          <tr><th>Hop</th><th>跃点 IP</th><th>城市 / 地区</th><th>ASN / 运营商</th><th>阶段 / 标签</th><th>丢包状态</th><th>延迟 (最优/峰值 · ±抖动)</th></tr>
+        </thead>
+        <tbody id="route-hops-tbody"></tbody>
+      </table>
+      <div id="route-bgp-section"></div>
     </div>
   </section>
 
@@ -282,15 +362,416 @@ async function delRouteTarget(id) {
   await act("/api/route/targets/delete", { id });
 }
 
-function renderRoute(st) {
+let lastState = null;
+let routeFocusId = null;
+let routeHopView = "auto"; // "auto" | "proxy" | "direct"
+let routeCollapseCity = false;
+const mapView = { zoom: 1.0, cx: 0.5, cy: 0.5, preset: "world", dragging: false, startX: 0, startY: 0, startCx: 0.5, startCy: 0.5 };
+
+const WORLD_DOT_MATRIX = [
+  0x3C07FF001FFFFF00n, 0x041FFF80FFFFFF80n, 0x003FFC007FFFFFC4n, 0x00FFF0000FFFFFF4n,
+  0x00FFE00007FFFFF0n, 0x007FE00017FFFFF8n, 0x003FE0000BFFFF80n, 0x001FC00001FFF870n,
+  0x001F800000FFE1F8n, 0x0003000000FF83FCn, 0x00030000003703FEn, 0x00040000012207FEn,
+  0x00E0000000220FFEn, 0x03E0000000200FFCn, 0x07E0000000C007E0n, 0x0FE0000000C007E0n,
+  0x1FE00000000003E0n, 0x1FC000000C0003E0n, 0x0F8000001F0003C0n, 0x0FC000003F8001C0n,
+  0x07C000003F0000C0n, 0x03C000003F000000n, 0x01C0000420000000n, 0x00C0000200000000n,
+  0x00C0000000000000n, 0x0000000000000000n,
+];
+
+function projectPacific(lat, lon) {
+  const cla = Math.max(-60, Math.min(75, lat));
+  let wl = lon % 360;
+  if (wl < -15) wl += 360;
+  else if (wl >= 345) wl -= 360;
+  const nx = Math.max(0.03, Math.min(0.97, (wl + 15) / 360));
+  const ny = Math.max(0.06, Math.min(0.94, (68 - cla) / 122));
+  return [nx, ny];
+}
+
+function haversineKm(la1, lo1, la2, lo2) {
+  const R = 6371;
+  const dLa = (la2 - la1) * Math.PI / 180;
+  const dLo = (lo2 - lo1) * Math.PI / 180;
+  const a = Math.sin(dLa / 2) ** 2 + Math.cos(la1 * Math.PI / 180) * Math.cos(la2 * Math.PI / 180) * Math.sin(dLo / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+function geoDistinct(a, b, deg = 0.45) {
+  return Math.abs(a[0] - b[0]) >= deg || Math.abs(a[1] - b[1]) >= deg;
+}
+
+function isHopPhysicallyBogus(hop, localLL) {
+  if (hop.is_private || hop.is_fake_ip || hop.hop === 1) return true;
+  if (typeof hop.lat !== "number" || typeof hop.lon !== "number") return false;
+  const dist = haversineKm(localLL[0], localLL[1], hop.lat, hop.lon);
+  const rtt = typeof hop.best_ms === "number" ? hop.best_ms : hop.rtt_ms;
+  if (typeof rtt === "number") {
+    // Fiber RTT lower bound is ~10 ms per 1000 km; reject impossible coordinates (e.g. 4ms to US Columbus or 10ms Beijing->Guangzhou)
+    if (dist > 2500 && rtt < 38) return true;
+    if (dist > 1200 && rtt < 20) return true;
+  }
+  return false;
+}
+
+function extractMapWaypoints(hops, startLL, endLL, localLL) {
+  const out = [];
+  for (const h of (hops || [])) {
+    if (h.is_private || h.is_fake_ip || h.hop === 1) continue;
+    if (typeof h.lat !== "number" || typeof h.lon !== "number") continue;
+    if (isHopPhysicallyBogus(h, localLL)) continue;
+    const pt = [h.lat, h.lon];
+    if (!geoDistinct(pt, startLL, 0.45)) continue;
+    if (endLL && !geoDistinct(pt, endLL, 0.45)) continue;
+    if (out.some((w) => !geoDistinct(pt, [w.lat, w.lon], 0.45))) continue;
+    const city = h.city || h.country || "";
+    if (!city) continue;
+    const label = (h.country && h.country !== "CN" && !city.includes(h.country))
+      ? `${city} (${h.country})` : city;
+    out.push({ label, lat: h.lat, lon: h.lon, rtt: h.rtt_ms, hop: h.hop });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function clampMapView() {
+  mapView.zoom = Math.max(1.0, Math.min(6.0, mapView.zoom));
+  const half = 0.5 / mapView.zoom;
+  mapView.cx = Math.max(half, Math.min(1 - half, mapView.cx));
+  mapView.cy = Math.max(half, Math.min(1 - half, mapView.cy));
+}
+
+function setMapPreset(preset) {
+  mapView.preset = preset;
+  const rt = lastState?.route_topology || {};
+  const lg = rt.local_geo || {};
+  const eg = rt.egress_geo || {};
+  const localNorm = projectPacific(typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41);
+  const egressNorm = (typeof eg.lat === "number" && typeof eg.lon === "number")
+    ? projectPacific(eg.lat, eg.lon) : localNorm;
+
+  if (preset === "egress") {
+    mapView.zoom = 2.6;
+    mapView.cx = egressNorm[0];
+    mapView.cy = egressNorm[1];
+  } else if (preset === "local_egress") {
+    const dx = Math.abs(localNorm[0] - egressNorm[0]);
+    const dy = Math.abs(localNorm[1] - egressNorm[1]);
+    const span = Math.max(dx * 1.65, dy * 1.9, 0.22);
+    mapView.zoom = Math.max(1.2, Math.min(3.4, 0.9 / span));
+    mapView.cx = (localNorm[0] + egressNorm[0]) / 2;
+    mapView.cy = (localNorm[1] + egressNorm[1]) / 2;
+  } else if (preset === "pacific") {
+    mapView.zoom = 1.45; mapView.cx = 0.53; mapView.cy = 0.34;
+  } else {
+    mapView.zoom = 1.0; mapView.cx = 0.5; mapView.cy = 0.5;
+  }
+  clampMapView();
+  if (lastState) renderRouteMap(lastState);
+}
+
+function zoomMap(factor, normX = 0.5, normY = 0.5) {
+  const prevZoom = mapView.zoom;
+  const worldX = mapView.cx + (normX - 0.5) / prevZoom;
+  const worldY = mapView.cy + (normY - 0.5) / prevZoom;
+  mapView.zoom = Math.max(1.0, Math.min(6.0, prevZoom * factor));
+  mapView.cx = worldX - (normX - 0.5) / mapView.zoom;
+  mapView.cy = worldY - (normY - 0.5) / mapView.zoom;
+  mapView.preset = "custom";
+  clampMapView();
+  if (lastState) renderRouteMap(lastState);
+}
+
+function effectiveHopView(focusedSvc) {
+  const hasDirectHops = Boolean(focusedSvc && focusedSvc.hops && focusedSvc.hops.length > 0);
+  if (!hasDirectHops) return "proxy";
+  return routeHopView === "proxy" ? "proxy" : "direct";
+}
+
+function setRouteFocus(id) {
+  routeFocusId = (routeFocusId === id) ? null : id;
+  routeHopView = "auto";
+  if (lastState) renderRoute(lastState);
+}
+
+function setRouteHopView(mode) {
+  routeHopView = mode;
+  if (lastState) renderRoute(lastState);
+}
+
+function toggleHopCollapse() {
+  routeCollapseCity = !routeCollapseCity;
+  if (lastState) renderRoute(lastState);
+}
+
+function copyDirectRule(host) {
+  const rule = `DOMAIN-SUFFIX,${host},DIRECT`;
+  if (navigator.clipboard) navigator.clipboard.writeText(rule).catch(() => {});
+  const b = $("banner");
+  if (b) {
+    b.style.display = "block";
+    b.textContent = `已复制直连分流规则：${rule}（可粘贴到 Clash / Mihomo 规则顶部）`;
+  }
+}
+
+(function initMapInteractions() {
+  const svg = $("route-map-svg");
+  if (!svg) return;
+  svg.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const r = svg.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+    zoomMap(e.deltaY < 0 ? 1.22 : 1 / 1.22, nx, ny);
+  }, { passive: false });
+  svg.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    mapView.dragging = true;
+    mapView.startX = e.clientX; mapView.startY = e.clientY;
+    mapView.startCx = mapView.cx; mapView.startCy = mapView.cy;
+    svg.classList.add("dragging");
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!mapView.dragging) return;
+    const r = svg.getBoundingClientRect();
+    const dx = (e.clientX - mapView.startX) / Math.max(1, r.width) / mapView.zoom;
+    const dy = (e.clientY - mapView.startY) / Math.max(1, r.height) / mapView.zoom;
+    mapView.cx = mapView.startCx - dx;
+    mapView.cy = mapView.startCy - dy;
+    mapView.preset = "custom";
+    clampMapView();
+    if (lastState) renderRouteMap(lastState);
+  });
+  window.addEventListener("mouseup", () => {
+    if (!mapView.dragging) return;
+    mapView.dragging = false;
+    svg.classList.remove("dragging");
+  });
+})();
+
+function renderRouteMap(st) {
+  const svg = $("route-map-svg");
+  if (!svg) return;
   const rt = st.route_topology || {};
-  const btn = $("route-trace-btn");
-  if (btn) btn.textContent = rt.running ? "正在执行 MTR 全链路探测…" : "立即探测全链路";
   const lg = rt.local_geo || {};
   const pe = rt.proxy_entry_geo || null;
   const eg = rt.egress_geo || {};
   const svcs = rt.services || [];
-  $("route-backbone-label").textContent = `${rt.transit_mode || rt.proxy_mode || "--"} · ${rt.backbone_tag || "--"} · ${rt.trace_engine || ""}`;
+  const W = 960, H = 360, PAD_X = 20, PAD_Y = 20;
+  const MW = W - PAD_X * 2, MH = H - PAD_Y * 2;
+  const toXY = ([nx, ny]) => [PAD_X + nx * MW, PAD_Y + ny * MH];
+
+  const vw = W / mapView.zoom, vh = H / mapView.zoom;
+  const vx = Math.max(0, Math.min(W - vw, mapView.cx * W - vw / 2));
+  const vy = Math.max(0, Math.min(H - vh, mapView.cy * H - vh / 2));
+  svg.setAttribute("viewBox", `${vx.toFixed(1)} ${vy.toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}`);
+
+  const zl = $("map-zoom-label");
+  if (zl) zl.textContent = `${mapView.zoom.toFixed(1)}×`;
+  const egBtn = $("map-preset-egress");
+  if (egBtn) {
+    const egTag = eg.city || eg.country || "落地";
+    egBtn.textContent = `聚焦落地区 (${egTag})`;
+  }
+  ["world", "egress", "local_egress", "pacific"].forEach((p) => {
+    const b = $("map-preset-" + p);
+    if (b) b.classList.toggle("active-pill", mapView.preset === p);
+  });
+
+  const inv = 1 / Math.sqrt(mapView.zoom);
+  const localLL = [typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41];
+  const localPt = toXY(projectPacific(localLL[0], localLL[1]));
+  const egressLL = (typeof eg.lat === "number" && typeof eg.lon === "number") ? [eg.lat, eg.lon] : null;
+  const egressPt = egressLL ? toXY(projectPacific(egressLL[0], egressLL[1])) : null;
+  const entryLL = (pe && typeof pe.lat === "number" && typeof pe.lon === "number"
+    && geoDistinct([pe.lat, pe.lon], localLL, 0.45)
+    && (!egressLL || geoDistinct([pe.lat, pe.lon], egressLL, 0.45)))
+    ? [pe.lat, pe.lon] : null;
+  const entryPt = entryLL ? toXY(projectPacific(entryLL[0], entryLL[1])) : null;
+
+  const focusedSvc = routeFocusId ? svcs.find((s) => s.id === routeFocusId) : null;
+  const svcColors = { antigravity: "#F5B454", claude: "#F472B6", codex: "#60A5FA" };
+  const palette = ["#4ADE80", "#C4A1FF", "#FB923C", "#38BDF8"];
+  const svcColor = (s, idx) => s.severity === "Critical" ? "#F37868" : (svcColors[s.id] || palette[idx % palette.length]);
+
+  const parts = [];
+  // Ocean horizontal dotted grid
+  for (let r = 1; r < 6; r++) {
+    const y = (H * r / 6).toFixed(1);
+    parts.push(`<line x1="12" y1="${y}" x2="${W-12}" y2="${y}" stroke="#162233" stroke-width="${(1*inv).toFixed(2)}" stroke-dasharray="2 16"/>`);
+  }
+  // 64x26 dot-matrix continents
+  const dotR = (1.8 * inv).toFixed(2);
+  for (let r = 0; r < WORLD_DOT_MATRIX.length; r++) {
+    const mask = WORLD_DOT_MATRIX[r];
+    if (mask === 0n) continue;
+    const py = (PAD_Y + (r / 25) * MH).toFixed(1);
+    for (let c = 0; c < 64; c++) {
+      if ((mask & (1n << BigInt(c))) !== 0n) {
+        const px = (PAD_X + (c / 63) * MW).toFixed(1);
+        const col = (c >= 20 && c <= 28 && r >= 6 && r <= 15) ? "#46A3AE"
+          : (c >= 40 && c <= 52 && r >= 5 && r <= 11) ? "#33607A" : "#283C54";
+        parts.push(`<circle cx="${px}" cy="${py}" r="${dotR}" fill="${col}"/>`);
+      }
+    }
+  }
+
+  const drawArc = (p0, p2, color, opts = {}) => {
+    const lift = opts.lift ?? 18;
+    const dist = Math.hypot(p2[0] - p0[0], p2[1] - p0[1]);
+    if (dist < 2.5) return;
+    const mx = (p0[0] + p2[0]) / 2;
+    const my = (p0[1] + p2[1]) / 2 - Math.min(72, dist * 0.22 + lift * inv);
+    const d = `M ${p0[0].toFixed(1)} ${p0[1].toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+    const op = opts.opacity ?? 0.9;
+    const dash = opts.dashed ? ` stroke-dasharray="${(5*inv).toFixed(1)} ${(4*inv).toFixed(1)}"` : "";
+    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${((opts.glowW||5)*inv).toFixed(2)}" opacity="${(op*0.24).toFixed(2)}"${dash}/>`);
+    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${((opts.w||2)*inv).toFixed(2)}" opacity="${op.toFixed(2)}"${dash}/>`);
+    if (opts.beads !== false && op >= 0.7) {
+      for (const t of [0.32, 0.68]) {
+        const u = 1 - t;
+        const bx = u*u*p0[0] + 2*u*t*mx + t*t*p2[0];
+        const by = u*u*p0[1] + 2*u*t*my + t*t*p2[1];
+        parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${(2.1*inv).toFixed(2)}" fill="${color}"/>`);
+      }
+    }
+  };
+
+  const drawNode = (pt, color, major = false) => {
+    const rOut = (major ? 9 : 6.2) * inv;
+    const rIn = (major ? 3.8 : 2.8) * inv;
+    parts.push(`<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${rOut.toFixed(2)}" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-opacity="0.55" stroke-width="${(1.1*inv).toFixed(2)}"/>`);
+    parts.push(`<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${rIn.toFixed(2)}" fill="${color}"/>`);
+  };
+
+  const placedLabels = [];
+  const drawPill = (pt, text, color, dx = 8, dy = -12, small = false) => {
+    const fs = (small ? 9.5 : 10.8) * inv;
+    const padX = (small ? 5 : 6.5) * inv;
+    const ph = (small ? 15 : 18) * inv;
+    const pw = Math.max(36 * inv, text.length * fs * 0.68 + padX * 2);
+    let lx = pt[0] + dx * inv;
+    let ly = pt[1] + dy * inv;
+    // Collision avoidance in map units
+    for (let tries = 0; tries < 5; tries++) {
+      const hit = placedLabels.find((b) => !(lx + pw < b[0] || lx > b[0] + b[2] || ly + ph < b[1] || ly > b[1] + b[3]));
+      if (!hit) break;
+      ly = hit[1] + hit[3] + 3 * inv;
+    }
+    lx = Math.max(vx + 6 * inv, Math.min(vx + vw - pw - 6 * inv, lx));
+    ly = Math.max(vy + 6 * inv, Math.min(vy + vh - ph - 6 * inv, ly));
+    placedLabels.push([lx, ly, pw, ph]);
+    parts.push(`<g>
+      <rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${pw.toFixed(1)}" height="${ph.toFixed(1)}" rx="${(ph/2).toFixed(1)}" fill="#0A101B" fill-opacity="0.92" stroke="${color}" stroke-opacity="0.65" stroke-width="${(0.9*inv).toFixed(2)}"/>
+      <text x="${(lx + padX).toFixed(1)}" y="${(ly + ph * 0.72).toFixed(1)}" fill="${color}" font-size="${fs.toFixed(1)}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">${esc(text)}</text>
+    </g>`);
+  };
+
+  let segCount = 0;
+  const activeView = effectiveHopView(focusedSvc);
+  const showDirectPrimary = Boolean(focusedSvc && activeView === "direct");
+  const focusedWaypoints = showDirectPrimary ? extractMapWaypoints(focusedSvc.hops, localLL, null, localLL) : [];
+  const underlayWaypoints = extractMapWaypoints(rt.underlay_hops, localLL, entryLL || egressLL, localLL);
+
+  // A) Proxy tunnel overlay chain: Local -> underlay waypoints -> proxy entry -> (dashed encrypted tunnel) -> egress hub
+  const proxyOpacity = (showDirectPrimary && focusedWaypoints.length > 0) ? 0.30 : 0.92;
+  let cursor = localPt;
+  for (const wp of underlayWaypoints) {
+    const p = toXY(projectPacific(wp.lat, wp.lon));
+    drawArc(cursor, p, "#8B9CFF", { lift: 10, opacity: proxyOpacity });
+    drawNode(p, "#8B9CFF", false);
+    if (proxyOpacity > 0.5) drawPill(p, `${wp.label}${typeof wp.rtt==="number"?" "+wp.rtt.toFixed(0)+"ms":""}`, "#8B9CFF", -54, -18, true);
+    cursor = p; segCount++;
+  }
+  if (entryPt) {
+    drawArc(cursor, entryPt, "#F5B454", { lift: 12, opacity: proxyOpacity });
+    cursor = entryPt; segCount++;
+  }
+  if (egressPt) {
+    // Dashed amber line indicates encrypted proxy relay tunnel (hops inside provider backbone are invisible)
+    drawArc(cursor, egressPt, entryPt ? "#F5B454" : "#2DD4BF", { lift: 14, opacity: proxyOpacity, dashed: Boolean(entryPt), beads: !entryPt });
+    segCount++;
+  }
+
+  // B) Proxy Egress -> Service destination arcs (dashed because outbound routers behind remote proxy are inferred via public BGP / CDN headers)
+  const hubPt = egressPt || localPt;
+  svcs.forEach((s, idx) => {
+    if (typeof s.edge_lat !== "number" || typeof s.edge_lon !== "number") return;
+    const dst = toXY(projectPacific(s.edge_lat, s.edge_lon));
+    const col = svcColor(s, idx);
+    const active = !focusedSvc || focusedSvc.id === s.id;
+    drawArc(hubPt, dst, col, { lift: 16 + idx * 12, opacity: active ? (focusedWaypoints.length ? 0.36 : 0.88) : 0.14, dashed: true, beads: active && !focusedWaypoints.length });
+    drawNode(dst, col, active && Boolean(focusedSvc));
+    if (active) {
+      const short = (s.name || "").split(/\s+/)[0];
+      const city = s.edge_city || s.cdn_pop || s.host;
+      drawPill(dst, `${short} · ${city}${typeof s.total_ms==="number" ? " ("+s.total_ms.toFixed(0)+"ms)" : ""}`, col, -38, -22, false);
+    }
+    if (active) segCount++;
+  });
+
+  // C) When viewing direct physical trace (e.g. GitHub: Beijing -> HK -> SG),
+  // draw its full real hop-by-hop chain directly on the map!
+  if (showDirectPrimary && focusedWaypoints.length > 0) {
+    let fCur = localPt;
+    focusedWaypoints.forEach((wp, wi) => {
+      const p = toXY(projectPacific(wp.lat, wp.lon));
+      drawArc(fCur, p, "#38BDF8", { lift: 12 + wi * 4, opacity: 0.96, w: 2.4 });
+      drawNode(p, "#38BDF8", wi === focusedWaypoints.length - 1);
+      const tag = `#${wp.hop} ${wp.label}${typeof wp.rtt==="number" ? " " + wp.rtt.toFixed(0) + "ms" : ""}`;
+      drawPill(p, tag, "#38BDF8", 10, wi % 2 === 0 ? -18 : 8, false);
+      fCur = p; segCount++;
+    });
+  }
+
+  // D) Major anchor nodes & pills on top
+  drawNode(localPt, "#F472B6", false);
+  drawPill(localPt, `本机 · ${lg.city || "本地"}${lg.isp ? " (" + lg.isp.split("·")[0].trim() + ")" : ""}`, "#F472B6", -110, -24, false);
+  if (entryPt) {
+    drawNode(entryPt, "#F5B454", true);
+    const eLbl = `中转 · ${pe.city || pe.country || "专线"}${typeof rt.proxy_entry_rtt_ms==="number" ? " (" + rt.proxy_entry_rtt_ms.toFixed(0) + "ms)" : ""}`;
+    drawPill(entryPt, eLbl, "#F5B454", -115, 8, false);
+  }
+  if (egressPt) {
+    drawNode(egressPt, "#2DD4BF", true);
+    drawPill(egressPt, `落地 · ${eg.city || ""}${eg.country ? " (" + eg.country + ")" : ""}`, "#2DD4BF", 10, 8, false);
+  }
+
+  svg.innerHTML = parts.join("");
+  const sub = $("route-map-subtitle");
+  if (sub) {
+    sub.textContent = showDirectPrimary && focusedWaypoints.length > 0
+      ? `当前视角：${focusedSvc.name} 物理直连对照（青蓝实线：${focusedWaypoints.map(w => w.label).join(" → ")}；淡虚线：代理通道对照）`
+      : (focusedSvc
+        ? `当前视角：${focusedSvc.name} 代理通道（${lg.city || "本地"} → ${pe?.city || "代理入口"} ⇢ ${eg.city || eg.country || "海外落地"} ⇢ ${focusedSvc.name}，虚线为隧道/BGP估算段）`
+        : `滚轮缩放 · 拖拽平移 · 当前落地：${eg.city || "--"} (${eg.country || "--"})，支持任意国家/地区自动适配`);
+  }
+  const cap = $("route-map-caption");
+  if (cap) {
+    cap.textContent = `太平洋视角 · 缩放 ${mapView.zoom.toFixed(1)}× · 共 ${Math.max(1, segCount)} 段地理路径`;
+  }
+}
+
+function renderRoute(st) {
+  lastState = st;
+  const rt = st.route_topology || {};
+  const btn = $("route-trace-btn");
+  if (btn) btn.textContent = rt.running ? "正在探测全链路…" : "立即探测全链路";
+  const lr = $("route-last-run");
+  if (lr) lr.textContent = rt.last_run ? `实测于 ${String(rt.last_run).slice(11, 19)}` : "";
+
+  const lg = rt.local_geo || {};
+  const pe = rt.proxy_entry_geo || null;
+  const eg = rt.egress_geo || {};
+  const svcs = rt.services || [];
+  if (routeFocusId && !svcs.some((s) => s.id === routeFocusId)) routeFocusId = null;
+
+  // Target filter bar
+  const fbar = $("route-focus-bar");
+  if (fbar) {
+    fbar.innerHTML = `<button class="btn sm ${!routeFocusId ? "active-pill" : ""}" onclick="setRouteFocus(null)">全部对比</button>` +
+      svcs.map((s) => `<button class="btn sm ${routeFocusId === s.id ? "active-pill" : ""}" onclick="setRouteFocus('${esc(s.id)}')">${esc((s.name || "").split(/\s+/)[0])}</button>`).join("");
+  }
+
   const peSub = pe && pe.ip
     ? `入口 ${pe.ip}${typeof rt.proxy_entry_rtt_ms === "number" ? " · " + rt.proxy_entry_rtt_ms.toFixed(0) + "ms" : ""}${pe.isp ? " · " + pe.isp : ""}`
     : `${rt.proxy_mode || "--"} · ${rt.backbone_tag || "支持自定义域名"}`;
@@ -299,12 +780,13 @@ function renderRoute(st) {
     <div class="card"><h3>中转入口与骨干线路</h3><strong>${esc(rt.transit_mode || rt.backbone_tag || "等待识别")}</strong><div class="muted mono">${esc(peSub)}</div></div>
     <div class="card"><h3>海外统一落地</h3><strong class="mono">${esc((eg.city || "--") + (eg.country ? " ("+eg.country+")" : ""))}</strong><div class="muted mono">${esc(eg.ip || "--")} · ${esc(eg.isp || eg.asn || "")}</div></div>`;
 
+  // End-to-end flow topology SVG
   const svg = $("route-flow-svg");
   const cols = ["#F5B454", "#F472B6", "#60A5FA", "#4ADE80", "#C4A1FF", "#FB923C"];
   const rightNodes = svcs.length ? svcs : [
-    { name: "Google Antigravity", host: "cloudcode-pa.googleapis.com", ok: false },
-    { name: "Claude (Anthropic)", host: "api.anthropic.com", ok: false },
-    { name: "Codex (OpenAI)", host: "api.openai.com", ok: false },
+    { id: "antigravity", name: "Google Antigravity", host: "cloudcode-pa.googleapis.com", ok: false },
+    { id: "claude", name: "Claude (Anthropic)", host: "api.anthropic.com", ok: false },
+    { id: "codex", name: "Codex (OpenAI)", host: "api.openai.com", ok: false },
   ];
   const h = Math.max(240, rightNodes.length * 64 + 32);
   svg.setAttribute("viewBox", `0 0 920 ${h}`);
@@ -314,38 +796,279 @@ function renderRoute(st) {
   const curves = rightNodes.map((s, i) => {
     const c = s.severity === "Critical" ? "#F37868" : cols[i % cols.length];
     const y = 16 + step * (i + 0.5);
+    const active = !routeFocusId || routeFocusId === s.id;
+    const op = active ? "0.92" : "0.26";
+    const sw = routeFocusId === s.id ? "2.4" : "1.2";
     return `
-      <path d="M 605 ${midY} C 650 ${midY}, 650 ${y}, 695 ${y}" fill="none" stroke="${c}" stroke-width="2" opacity="0.85"/>
-      <rect x="695" y="${y-22}" width="212" height="44" rx="10" fill="#0D1420" stroke="${c}" stroke-opacity="0.65"/>
-      <text x="708" y="${y-4}" fill="#F1F5FA" font-size="12" font-weight="600">${esc(s.name)}</text>
-      <text x="708" y="${y+13}" fill="${c}" font-size="11" class="mono">${esc(fmtMs(s.total_ms))} · ${esc(s.cdn_pop || s.edge_city || "--")}</text>`;
+      <path d="M 605 ${midY} C 650 ${midY}, 650 ${y}, 695 ${y}" fill="none" stroke="${c}" stroke-width="${active ? 2.2 : 1.3}" opacity="${op}"/>
+      <g style="cursor:pointer;" onclick="setRouteFocus('${esc(s.id)}')">
+        <rect x="695" y="${y-22}" width="212" height="44" rx="10" fill="#0D1420" stroke="${c}" stroke-width="${sw}" stroke-opacity="${active ? 0.85 : 0.35}"/>
+        <text x="708" y="${y-4}" fill="#F1F5FA" font-size="12" font-weight="600" opacity="${op}">${esc(s.name)}</text>
+        <text x="708" y="${y+13}" fill="${c}" font-size="11" class="mono" opacity="${op}">${esc(fmtMs(s.total_ms))} · ${esc(s.cdn_pop || s.edge_city || "--")}</text>
+      </g>`;
   }).join("");
   const midTitle = pe && pe.ip && pe.ip !== eg.ip ? `中转入口 · ${pe.city || pe.country || "专线"}` : (rt.proxy_mode || "代理 / TUN");
   const midSub = pe && pe.ip ? `${pe.ip}${typeof rt.proxy_entry_rtt_ms === "number" ? " · " + rt.proxy_entry_rtt_ms.toFixed(0) + "ms" : ""}` : (rt.backbone_tag || "点击探测");
   svg.innerHTML = `
     <path d="M 192 ${midY} C 215 ${midY}, 215 ${midY}, 240 ${midY}" fill="none" stroke="#2DD4BF" stroke-width="2"/>
-    <path d="M 412 ${midY} C 435 ${midY}, 435 ${midY}, 460 ${midY}" fill="none" stroke="#8B9CFF" stroke-width="2"/>
+    <path d="M 412 ${midY} C 435 ${midY}, 435 ${midY}, 460 ${midY}" fill="none" stroke="#F5B454" stroke-width="2" stroke-dasharray="${pe && pe.ip !== eg.ip ? "5 4" : "none"}"/>
     <rect x="12" y="${midY-28}" width="180" height="56" rx="10" fill="#0D1420" stroke="#2DD4BF" stroke-opacity="0.65"/>
     <text x="24" y="${midY-7}" fill="#F1F5FA" font-size="12.5" font-weight="600">本机 · ${esc(lg.city || "本地")}</text>
     <text x="24" y="${midY+13}" fill="#2DD4BF" font-size="11" class="mono">${esc(lg.ip || st.gateway_ip || "--")}</text>
-    <rect x="240" y="${midY-28}" width="172" height="56" rx="10" fill="#0D1420" stroke="#8B9CFF" stroke-opacity="0.65"/>
+    <rect x="240" y="${midY-28}" width="172" height="56" rx="10" fill="#0D1420" stroke="#F5B454" stroke-opacity="0.72"/>
     <text x="252" y="${midY-7}" fill="#F1F5FA" font-size="12" font-weight="600">${esc(midTitle)}</text>
-    <text x="252" y="${midY+13}" fill="#8B9CFF" font-size="11" class="mono">${esc(midSub)}</text>
+    <text x="252" y="${midY+13}" fill="#F5B454" font-size="11" class="mono">${esc(midSub)}</text>
     <rect x="460" y="${midY-28}" width="145" height="56" rx="10" fill="#0C1D1D" stroke="#2DD4BF" stroke-width="1.5"/>
     <text x="472" y="${midY-7}" fill="#F1F5FA" font-size="12" font-weight="600">${esc(eg.city || "海外落地")} ${esc(eg.country || "")}</text>
     <text x="472" y="${midY+13}" fill="#2DD4BF" font-size="11" class="mono">${esc(eg.ip || "--")}</text>
     ${curves}`;
 
-  $("route-svc-table").innerHTML = svcs.length
-    ? `<table><thead><tr><th>目标服务</th><th>域名 / 解析 IP</th><th>通道</th><th>边缘 POP / 源站</th><th>延迟</th><th>结论</th><th></th></tr></thead><tbody>` +
-      svcs.map((s) => `<tr><td><strong>${esc(s.name)}</strong></td><td class="mono">${esc(s.host)}<div class="muted">${esc(s.resolved_ip || "--")}${s.is_fake_ip ? " (Fake-IP)" : ""}</div></td><td>${esc(s.via_mode)}</td><td class="mono">${esc(s.cdn_pop || s.edge_city || "--")}</td><td class="mono">${esc(fmtMs(s.total_ms))}</td><td><span class="badge ${esc(s.severity)}">${esc(s.verdict)}</span></td><td>${s.builtin ? "" : `<button class="btn" style="font-size:11px;padding:3px 7px;" onclick="delRouteTarget('${esc(s.id)}')">删除</button>`}</td></tr>`).join("") +
+  // Global zoomable map
+  renderRouteMap(st);
+
+  const visibleSvcs = routeFocusId ? svcs.filter((s) => s.id === routeFocusId) : svcs;
+  const fmtBgpInline = (b) => {
+    if (!b || !b.hops || !b.hops.length) return `<span class="muted">--</span>`;
+    return `<span class="mono" style="font-size:11.5px;color:#c4b5fd;">${b.hops.map((x) => esc(x.name || x.asn)).join(" → ")}</span> <span class="badge Muted" title="${esc(b.disclaimer || "公开 BGP 估算，可能与实际不同")}">估算</span>`;
+  };
+  $("route-svc-table").innerHTML = visibleSvcs.length
+    ? `<table><thead><tr><th>目标服务</th><th>域名 / 解析 IP</th><th>边缘节点 / 真实落点</th><th>出站 BGP 骨干参考 (估算)</th><th>延迟</th><th>结论</th><th></th></tr></thead><tbody>` +
+      visibleSvcs.map((s) => `<tr><td><strong style="cursor:pointer;" onclick="setRouteFocus('${esc(s.id)}')">${esc(s.name)}</strong><div class="muted">${esc(s.via_mode)}</div></td><td class="mono">${esc(s.host)}<div class="muted">${esc(s.resolved_ip || "--")}${s.is_fake_ip ? " (Fake-IP)" : ""}</div></td><td class="mono">${esc(s.cdn_pop || s.edge_city || "--")}</td><td>${fmtBgpInline(s.bgp_as_path)}</td><td class="mono">${esc(fmtMs(s.total_ms))}</td><td><span class="badge ${esc(s.severity)}">${esc(s.verdict)}</span></td><td>${s.builtin ? "" : `<button class="btn sm" onclick="delRouteTarget('${esc(s.id)}')">删除</button>`}</td></tr>`).join("") +
       `</tbody></table>`
     : `<p class="muted">点击右上角「立即探测全链路」扫描 AI 服务与自定义域名整体路由。</p>`;
 
-  const hops = rt.underlay_hops || [];
-  $("route-hops-tbody").innerHTML = hops.length
-    ? hops.map((h) => `<tr><td class="mono">#${h.hop}</td><td class="mono">${esc(h.ip || "*")}</td><td>${esc((h.city || "") + (h.country ? " · "+h.country : "") || (h.is_private ? "局域网" : "--"))}</td><td class="muted">${esc(h.asn || "--")}</td><td>${h.carrier_tag ? `<span class="badge Info">${esc(h.carrier_tag)}</span>` : ""}</td><td class="mono">${typeof h.loss_pct === "number" ? h.loss_pct.toFixed(0)+"%" : "--"}</td><td class="mono">${esc(fmtMs(h.rtt_ms))}${typeof h.best_ms==="number"&&typeof h.worst_ms==="number" ? ` (${h.best_ms.toFixed(0)}/${h.worst_ms.toFixed(0)}${typeof h.stdev_ms==="number" ? " ±"+h.stdev_ms.toFixed(1) : ""})` : ""}</td></tr>`).join("")
-    : `<tr><td colspan="7" class="muted">暂无逐跳路由数据，点击「立即探测全链路」开始追踪。</td></tr>`;
+  // Hop-by-hop detail table with dual-path switcher (Proxy Underlay vs Direct Physical),
+  // smart direct-route optimization advice, city grouping toggle, and ICMP rate-limit classification.
+  const focusedSvc = routeFocusId ? svcs.find((s) => s.id === routeFocusId) : null;
+  const hasDirectHops = Boolean(focusedSvc && focusedSvc.hops && focusedSvc.hops.length > 0);
+  const activeView = effectiveHopView(focusedSvc);
+  const underlayHops = rt.underlay_hops || [];
+  const hops = (activeView === "direct" && hasDirectHops) ? focusedSvc.hops : underlayHops;
+  const localLL = [typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41];
+
+  // Dual-path switcher buttons
+  const swEl = $("route-path-switch");
+  if (swEl) {
+    if (hasDirectHops) {
+      const entryName = pe && pe.city ? `至${pe.city}中转` : "至代理入口";
+      swEl.innerHTML = `
+        <button class="btn sm ${activeView === "proxy" ? "active-pill" : ""}" onclick="setRouteHopView('proxy')">代理前半段 (${esc(entryName)} · ${underlayHops.length}跳)</button>
+        <button class="btn sm ${activeView === "direct" ? "active-pill" : ""}" onclick="setRouteHopView('direct')">物理直连对照 (${esc(focusedSvc.name)} · ${focusedSvc.hops.length}跳)</button>`;
+    } else {
+      swEl.innerHTML = "";
+    }
+  }
+
+  const colBtn = $("route-collapse-btn");
+  if (colBtn) {
+    colBtn.textContent = routeCollapseCity ? "展开全部跃点" : "按城市折叠";
+    colBtn.classList.toggle("active-pill", routeCollapseCity);
+  }
+
+  // Smart direct-route optimization suggestion when physical direct RTT beats proxy RTT significantly
+  const adviceEl = $("route-advice-box");
+  if (adviceEl) {
+    let adviceHtml = "";
+    if (focusedSvc && hasDirectHops) {
+      const lastDirectRtt = focusedSvc.direct_ms ?? [...focusedSvc.hops].reverse().find((x) => typeof x.rtt_ms === "number")?.rtt_ms;
+      if (typeof lastDirectRtt === "number" && typeof focusedSvc.total_ms === "number" && lastDirectRtt + 15 < focusedSvc.total_ms) {
+        const saved = (focusedSvc.total_ms - lastDirectRtt).toFixed(0);
+        const wps = extractMapWaypoints(focusedSvc.hops, localLL, null, localLL).map((w) => w.label);
+        const viaStr = wps.length ? `（经 ${wps.join(" → ")}）` : "";
+        adviceHtml = `<div class="callout good">
+          <div><strong>💡 发现更优直连路径：</strong>绕开代理物理直连 <strong>${esc(focusedSvc.name)}</strong> 仅需 <strong class="mono">${lastDirectRtt.toFixed(0)} ms</strong>${esc(viaStr)}，比当前代理通道（<span class="mono">${focusedSvc.total_ms.toFixed(0)} ms</span>）快 <strong>${saved} ms</strong>。建议为 <span class="mono">${esc(focusedSvc.host)}</span> 配置直连规则。</div>
+          <button class="btn sm" onclick="copyDirectRule('${esc(focusedSvc.host)}')">复制直连规则</button>
+        </div>`;
+      }
+    }
+    adviceEl.innerHTML = adviceHtml;
+  }
+
+  const hTitle = $("route-hops-title");
+  const hNote = $("route-hops-note");
+  if (activeView === "direct" && hasDirectHops) {
+    const relayLabel = pe && pe.city ? `${pe.city}中转` : "代理入口";
+    const egressLabel = eg && (eg.city || eg.country) ? `${eg.city || ""}${eg.country ? " (" + eg.country + ")" : ""}落地` : "海外落地";
+    if (hTitle) hTitle.textContent = `逐跳路由明细 · 物理直连对照 (${focusedSvc.name})`;
+    if (hNote) {
+      hNote.style.display = "flex";
+      hNote.innerHTML = `<div><strong>绕开代理的物理网卡直连路径（不经过${esc(relayLabel)}与${esc(egressLabel)}）：</strong>数据包经本机物理网卡直达 <span class="mono">${esc(focusedSvc.host)}</span> 真实机房；想看走代理时的前半段及海外出站 BGP 骨干估算，请点击右上角「代理前半段」。</div>`;
+    }
+    $("route-backbone-label").textContent = `${hops.length} 跳`;
+  } else {
+    const targetName = focusedSvc ? ` → ${focusedSvc.name}` : "";
+    if (hTitle) hTitle.textContent = pe && pe.ip ? `逐跳路由明细 · 代理前半段 (至${pe.city || "中转"} ${pe.ip})` : "逐跳路由明细 · 代理前半段";
+    if (hNote) {
+      hNote.style.display = "flex";
+      hNote.innerHTML = pe && pe.ip
+        ? `<div><strong>当前走代理时的可观测前半段（${esc(lg.city || "本地")} → ${esc(pe.city || "中转入口")} ${esc(pe.ip)}）：</strong>进入中转入口后即封装为加密专线隧道直达 ${esc(eg.city || "海外落地")} (${esc(eg.ip || "--")})${esc(targetName)}，隧道内部机房跳数对外部不可见。</div>`
+        : `<div>展示本机物理网卡向外追踪的逐跳路径与延迟抖动统计。</div>`;
+    }
+    $("route-backbone-label").textContent = `${rt.transit_mode || rt.proxy_mode || "--"} · ${hops.length} 跳`;
+  }
+
+  // Detect whether downstream hops recover to 0% loss (indicates router ICMP rate-limiting, not real packet loss)
+  const hasDownstreamHealthy = (idx) => {
+    for (let j = idx + 1; j < hops.length; j++) {
+      if (hops[j].ip && typeof hops[j].loss_pct === "number" && hops[j].loss_pct <= 5) return true;
+    }
+    return false;
+  };
+
+  // Normalize every hop into structured display metadata
+  const normHops = hops.map((h, idx) => {
+    const bogus = isHopPhysicallyBogus(h, localLL);
+    const isPriv = h.is_private || h.hop === 1 || (bogus && (h.hop <= 4 || (typeof h.best_ms === "number" && h.best_ms < 15)));
+    const isTimeout = !h.ip;
+    const loc = isTimeout
+      ? "中间节点 (不响应探测)"
+      : (isPriv ? "本机局域网 / 企业内网"
+        : (bogus ? "运营商骨干 (本地汇聚)" : (((h.city || "") + (h.country ? " · " + h.country : "")) || "--")));
+    const groupKey = isTimeout ? "__timeout__" : (isPriv ? "本机局域网 / 企业内网" : (bogus ? "运营商骨干 (本地汇聚)" : (h.country ? `${(h.city || "").replace(/湾仔|九龙|Central /g, "") || h.country} · ${h.country}` : loc)));
+    const asnTxt = isTimeout ? "--" : (isPriv ? "内网网关 / 企业私网" : (h.asn || "--"));
+    const tagTxt = isPriv ? (h.carrier_tag || "企业内网") : (h.carrier_tag || "");
+    const lossVal = typeof h.loss_pct === "number" ? h.loss_pct : (h.ip ? 0 : 100);
+    const isRateLimited = lossVal > 0 && hasDownstreamHealthy(idx);
+    return { h, idx, bogus, isPriv, isTimeout, loc, groupKey, asnTxt, tagTxt, lossVal, isRateLimited };
+  });
+
+  // Assign intra-city role hint when expanded (e.g., 香港3跳 -> 边境对接 / 骨干转发 / 出海核心)
+  const roleHint = (list, i) => {
+    const cur = list[i];
+    if (cur.isTimeout || cur.isPriv) return "";
+    if (i === list.length - 1) return "终点机房";
+    const samePrev = i > 0 && list[i - 1].groupKey === cur.groupKey;
+    const sameNext = i + 1 < list.length && list[i + 1].groupKey === cur.groupKey;
+    if (!samePrev && sameNext) return "入境对接";
+    if (samePrev && sameNext) return "同城转发";
+    if (samePrev && !sameNext) return "出海核心";
+    return "";
+  };
+
+  let tbodyHtml = "";
+  if (!normHops.length) {
+    tbodyHtml = `<tr><td colspan="7" class="muted">暂无逐跳路由数据，点击「立即探测全链路」开始追踪。</td></tr>`;
+  } else if (routeCollapseCity) {
+    // Group consecutive hops sharing the same city / private zone
+    const groups = [];
+    for (const item of normHops) {
+      if (item.isTimeout) {
+        if (groups.length && groups[groups.length - 1].key === "__timeout__") groups[groups.length - 1].items.push(item);
+        else groups.push({ key: "__timeout__", title: "禁 ICMP 中间节点", items: [item] });
+        continue;
+      }
+      if (groups.length && groups[groups.length - 1].key === item.groupKey) {
+        groups[groups.length - 1].items.push(item);
+      } else {
+        groups.push({ key: item.groupKey, title: item.groupKey, items: [item] });
+      }
+    }
+    tbodyHtml = groups.map((g) => {
+      const firstH = g.items[0].h.hop, lastH = g.items[g.items.length - 1].h.hop;
+      const hopSpan = firstH === lastH ? `#${firstH}` : `#${firstH}–#${lastH}`;
+      const ips = g.items.map((x) => x.h.ip).filter(Boolean);
+      const ipSummary = ips.length === 0 ? "* (不响应探测)" : (ips.length === 1 ? ips[0] : `${ips[0]} … ${ips[ips.length - 1]}`);
+      const rtts = g.items.map((x) => x.h.rtt_ms).filter((v) => typeof v === "number");
+      const rttSummary = rtts.length ? `${Math.min(...rtts).toFixed(1)} – ${Math.max(...rtts).toFixed(1)} ms` : "--";
+      const asns = [...new Set(g.items.map((x) => x.asnTxt).filter((a) => a && a !== "--"))];
+      const tags = [...new Set(g.items.map((x) => x.tagTxt).filter(Boolean))];
+      const allRateLimited = g.items.every((x) => x.lossVal === 0 || x.isRateLimited);
+      const anyLoss = g.items.some((x) => x.lossVal > 0);
+      const lossBadge = !anyLoss
+        ? `<span class="good mono">0%</span>`
+        : (allRateLimited ? `<span class="badge Muted">限速 (正常)</span>` : `<span class="warn mono">有丢包</span>`);
+      return `<tr class="hop-group-row" onclick="toggleHopCollapse()" title="点击展开全部逐跳明细">
+        <td class="mono">${hopSpan}</td>
+        <td class="mono">${esc(ipSummary)} <span class="muted">(${g.items.length} 跳)</span></td>
+        <td><strong>${esc(g.title)}</strong></td>
+        <td class="muted">${esc(asns.slice(0, 2).join(" / ") || "--")}</td>
+        <td>${tags.slice(0, 2).map((t) => `<span class="badge ${g.items[0].isPriv ? "Muted" : "Info"}">${esc(t)}</span>`).join(" ")}</td>
+        <td>${lossBadge}</td>
+        <td class="mono">${rttSummary}</td>
+      </tr>`;
+    }).join("");
+  } else {
+    tbodyHtml = normHops.map((item, i) => {
+      const { h, isPriv, loc, asnTxt, tagTxt, lossVal, isRateLimited } = item;
+      const role = roleHint(normHops, i);
+      const lossCell = isRateLimited
+        ? `<span class="badge Muted" title="中间路由器限制了 ICMP 回复频率（后续跃点正常 0% 丢包），并非真实链路丢包">限速 (${lossVal.toFixed(0)}%)</span>`
+        : (lossVal >= 50 ? `<span class="crit mono">${lossVal.toFixed(0)}%</span>`
+          : (lossVal > 0 ? `<span class="warn mono">${lossVal.toFixed(0)}%</span>` : `<span class="good mono">0%</span>`));
+      const badges = [
+        tagTxt ? `<span class="badge ${isPriv ? "Muted" : "Info"}">${esc(tagTxt)}</span>` : "",
+        role ? `<span class="badge Muted">${esc(role)}</span>` : "",
+      ].filter(Boolean).join(" ");
+      return `<tr>
+        <td class="mono">#${h.hop}</td>
+        <td class="mono">${esc(h.ip || "* (禁 ICMP)")}</td>
+        <td>${esc(loc)}</td>
+        <td class="muted">${esc(asnTxt)}</td>
+        <td>${badges}</td>
+        <td>${lossCell}</td>
+        <td class="mono">${esc(fmtMs(h.rtt_ms))}${typeof h.best_ms==="number"&&typeof h.worst_ms==="number" ? ` (${h.best_ms.toFixed(0)}/${h.worst_ms.toFixed(0)}${typeof h.stdev_ms==="number" ? " ±"+h.stdev_ms.toFixed(1) : ""})` : ""}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  // When viewing proxy underlay hops, append the encrypted tunnel bridge row so the end-to-end story is crystal clear
+  if (activeView === "proxy" && pe && pe.ip && eg && eg.ip && pe.ip !== eg.ip) {
+    const destSuffix = focusedSvc ? ` → ${focusedSvc.name} (${fmtMs(focusedSvc.total_ms)})` : " → 目标 AI 服务 / 域名";
+    tbodyHtml += `<tr class="tunnel-row">
+      <td class="mono">⇢</td>
+      <td class="mono">${esc(pe.ip)} ⇢ ${esc(eg.ip)}</td>
+      <td><strong>${esc(pe.city || "中转")} ⇢ ${esc(eg.city || "海外落地")} (${esc(eg.country || "")})</strong></td>
+      <td>代理加密专线隧道（机房内部跳不可透视）${esc(destSuffix)}</td>
+      <td><span class="badge Warning">加密专线</span></td>
+      <td><span class="good mono">连通</span></td>
+      <td class="mono">${focusedSvc ? fmtMs(focusedSvc.total_ms) : "--"}</td>
+    </tr>`;
+  }
+
+  $("route-hops-tbody").innerHTML = tbodyHtml;
+
+  // Render outbound public BGP AS-Path inference section (for any dynamic egress country/ASN)
+  const bgpSec = $("route-bgp-section");
+  if (bgpSec) {
+    const bgpTargets = (focusedSvc ? [focusedSvc] : svcs).filter((s) => s.bgp_as_path && s.bgp_as_path.hops && s.bgp_as_path.hops.length);
+    if (bgpTargets.length) {
+      const egDisplay = `${eg.city || "当前落地"}${eg.country ? " (" + eg.country + ")" : ""}${eg.asn ? " · " + eg.asn : ""}`;
+      const cardsHtml = bgpTargets.map((s) => {
+        const b = s.bgp_as_path;
+        const nodes = b.hops.map((n, idx) => {
+          const cls = idx === 0 ? "egress" : (idx === b.hops.length - 1 ? "target" : "");
+          return `<div class="bgp-node ${cls}">
+            <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
+              <strong class="mono" style="font-size:12px;">${esc(n.asn)}</strong>
+              <span class="badge Muted" style="font-size:10.5px;">${esc(n.role || "骨干")}</span>
+            </div>
+            <div style="font-size:12px;margin-top:3px;">${esc(n.name)}</div>
+            ${n.city ? `<div class="muted" style="font-size:11px;">${esc(n.city)}</div>` : ""}
+          </div>`;
+        }).join(`<span class="bgp-arrow">⇢</span>`);
+        return `<div style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(35,50,77,.65);">
+          <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;align-items:center;">
+            <strong>${esc(s.name)} <span class="muted mono">(${esc(s.host)})</span></strong>
+            <span class="muted" style="font-size:11.5px;">${esc(b.match_type || "公开 BGP 推演")} · 来源：${esc(b.rrc_location || "RIPEstat")}</span>
+          </div>
+          <div class="bgp-chain">${nodes}</div>
+        </div>`;
+      }).join("");
+
+      bgpSec.innerHTML = `<div class="bgp-panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <strong style="font-size:13.5px;color:#e2e8f0;">出站段国际骨干路径参考（当前落地：${esc(egDisplay)} ⇢ 目标服务）</strong>
+          <span class="badge Warning">公开 BGP 推演 · 仅供参考</span>
+        </div>
+        <div class="callout warn" style="margin-bottom:4px;">
+          <div><strong>⚠️ 重要说明（可能与实际路由不同）：</strong>由于本机无法穿透远程代理服务器执行逐跳探测，下方路径基于全球公开 BGP 路由表（RIPEstat）及当前落地运营商（<span class="mono">${esc(eg.asn || "--")}</span>）的公开互联关系推演，仅反映运营商层级路径；<strong>代理服务商实际的出站策略、私有内网回源或动态 BGP 调优可能与此不同，请勿等同于实测逐跳。</strong></div>
+        </div>
+        ${cardsHtml}
+      </div>`;
+    } else {
+      bgpSec.innerHTML = "";
+    }
+  }
 }
 
 function render(st) {

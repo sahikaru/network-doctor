@@ -16,13 +16,14 @@ use gpui_kit::{
     div, prelude::*, px,
 };
 
+use crate::collectors::route::is_hop_rate_limited;
 use crate::engine::EngineHandle;
 use crate::model::{
     AiDiagReport, BaselineSnapshot, BlameOwner, ProbeMode, RouteHop, SegmentStatus, Severity,
     TelemetryState, WorkerCommand, format_bytes_per_sec, format_bytes_total,
 };
 use crate::tray::TrayController;
-use charts::ChartInteraction;
+use charts::{ChartInteraction, MapViewport, project_pacific};
 use theme::{AppTheme, BadgeTone, UiPalette, mono_font_family};
 use widgets::{
     AlertKind, UiButton, alert_banner, icon_svg, progress_bar, segmented_tabs, text_input_box,
@@ -110,6 +111,9 @@ pub struct NetworkDoctorView {
     last_synced_rev: u64,
     page: Page,
     route_focus: Option<String>,
+    route_hop_view_proxy: bool,
+    route_collapse_city: bool,
+    route_map_viewport: MapViewport,
     ai_tab: AiTab,
     history_window: HistoryWindow,
     app_theme: AppTheme,
@@ -210,6 +214,9 @@ impl NetworkDoctorView {
             last_synced_rev: 0,
             page: Page::Overview,
             route_focus: None,
+            route_hop_view_proxy: false,
+            route_collapse_city: false,
+            route_map_viewport: MapViewport::default(),
             ai_tab: AiTab::Claude,
             history_window: HistoryWindow::H6,
             app_theme,
@@ -298,10 +305,7 @@ impl NetworkDoctorView {
         });
         self.show_toast(
             AlertKind::Info,
-            format!(
-                "已添加 {}，正在执行 MTR 全链路路由探测…",
-                host_or_url.trim()
-            ),
+            format!("已添加 {}，正在探测全链路路由…", host_or_url.trim()),
             cx,
         );
     }
@@ -3017,6 +3021,7 @@ impl NetworkDoctorView {
                 .label("全部对比")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.route_focus = None;
+                    this.route_hop_view_proxy = false;
                     cx.notify();
                 }));
             if self.route_focus.is_none() {
@@ -3043,6 +3048,7 @@ impl NetworkDoctorView {
                     } else {
                         Some(tid.clone())
                     };
+                    this.route_hop_view_proxy = false;
                     cx.notify();
                 }));
             filter_bar = filter_bar.child(if is_active {
@@ -3058,7 +3064,7 @@ impl NetworkDoctorView {
             .icon(IconName::RefreshCw)
             .loading(rt.running)
             .label(if rt.running {
-                "正在执行 MTR 全链路探测…"
+                "正在探测全链路…"
             } else {
                 "立即探测全链路"
             })
@@ -3066,7 +3072,7 @@ impl NetworkDoctorView {
                 this.engine.send(WorkerCommand::RunRouteTrace);
                 this.show_toast(
                     AlertKind::Info,
-                    "正在并发执行本地直连 GeoIP、MTR 多跳追踪与全目标路由探测…",
+                    "正在并发执行本地位置识别、逐跳路径追踪与全目标路由探测…",
                     cx,
                 );
             }))
@@ -3096,7 +3102,7 @@ impl NetworkDoctorView {
                         });
                         this.show_toast(
                             AlertKind::Info,
-                            format!("已添加 {name} ({host})，正在执行 MTR 路由探测…"),
+                            format!("已添加 {name} ({host})，正在探测完整路由…"),
                             cx,
                         );
                     }))
@@ -3297,6 +3303,13 @@ impl NetworkDoctorView {
                 },
             ));
 
+        let focused_svc = self
+            .route_focus
+            .as_deref()
+            .and_then(|id| rt.services.iter().find(|s| s.id == id));
+        let has_direct_hops = focused_svc.is_some_and(|s| !s.hops.is_empty());
+        let show_direct_view = has_direct_hops && !self.route_hop_view_proxy;
+
         let flow_chart = charts::route_flow_topology_chart(
             rt,
             targets,
@@ -3314,14 +3327,150 @@ impl NetworkDoctorView {
                         } else {
                             Some(id)
                         };
+                        this.route_hop_view_proxy = false;
                         cx.notify();
                     });
                 }
             },
         );
 
-        let global_map =
-            charts::route_global_map_chart(rt, self.route_focus.as_deref(), mono.clone());
+        let local_world = project_pacific(
+            rt.local_geo.lat.unwrap_or(39.90),
+            rt.local_geo.lon.unwrap_or(116.41),
+        );
+        let egress_world = rt
+            .egress_geo
+            .lat
+            .zip(rt.egress_geo.lon)
+            .map(|(la, lo)| project_pacific(la, lo))
+            .unwrap_or(local_world);
+        let egress_focus_label = format!(
+            "聚焦落地区 ({})",
+            rt.egress_geo
+                .city
+                .as_deref()
+                .or(rt.egress_geo.country.as_deref())
+                .unwrap_or("落地")
+        );
+
+        let global_map = div()
+            .id("route-global-map-wrap")
+            .w_full()
+            .cursor_crosshair()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.route_map_viewport.on_mouse_down(ev) {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.route_map_viewport.on_mouse_move(ev) {
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                if this.route_map_viewport.on_scroll(ev) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(charts::route_global_map_chart(
+                rt,
+                self.route_focus.as_deref(),
+                show_direct_view,
+                &self.route_map_viewport,
+                mono.clone(),
+            ));
+
+        let map_controls = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.0))
+            .flex_wrap()
+            .child(
+                UiButton::new("rmap-world", pal)
+                    .ghost()
+                    .xsmall()
+                    .label("全球")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.route_map_viewport.reset();
+                        cx.notify();
+                    }))
+                    .build(),
+            )
+            .child(
+                UiButton::new("rmap-egress", pal)
+                    .outline()
+                    .xsmall()
+                    .label(egress_focus_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.route_map_viewport
+                            .focus_point(egress_world.0, egress_world.1, 2.6);
+                        cx.notify();
+                    }))
+                    .build(),
+            )
+            .child(
+                UiButton::new("rmap-pair", pal)
+                    .ghost()
+                    .xsmall()
+                    .label("本机→落地")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.route_map_viewport
+                            .focus_pair(local_world, egress_world);
+                        cx.notify();
+                    }))
+                    .build(),
+            )
+            .child(
+                UiButton::new("rmap-pacific", pal)
+                    .ghost()
+                    .xsmall()
+                    .label("跨太平洋")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.route_map_viewport.focus_point(0.53, 0.34, 1.45);
+                        cx.notify();
+                    }))
+                    .build(),
+            )
+            .child(
+                UiButton::new("rmap-zout", pal)
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Minus)
+                    .tooltip("缩小地图")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.route_map_viewport.zoom_by(1.0 / 1.35, 0.5, 0.5);
+                        cx.notify();
+                    }))
+                    .build(),
+            )
+            .child(
+                UiButton::new("rmap-zreset", pal)
+                    .ghost()
+                    .xsmall()
+                    .label(format!("{:.1}×", self.route_map_viewport.zoom))
+                    .tooltip("点击重置为 1.0× 全球视角")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.route_map_viewport.reset();
+                        cx.notify();
+                    }))
+                    .build(),
+            )
+            .child(
+                UiButton::new("rmap-zin", pal)
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip("放大地图（或 ⌘+滚轮）")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.route_map_viewport.zoom_by(1.35, 0.5, 0.5);
+                        cx.notify();
+                    }))
+                    .build(),
+            );
 
         // Service comparison rows
         let visible_services: Vec<_> = rt
@@ -3344,10 +3493,10 @@ impl NetworkDoctorView {
                 .text_color(pal.fg_muted)
                 .child(div().w(px(140.0)).child("目标服务"))
                 .child(div().flex_1().min_w_0().child("入口域名 & DNS / 真实 IP"))
-                .child(div().w(px(135.0)).child("接入通道"))
-                .child(div().w(px(145.0)).child("边缘 POP / 源站"))
-                .child(div().w(px(95.0)).child("端到端延迟"))
-                .child(div().w(px(195.0)).child("路由与地区结论")),
+                .child(div().w(px(130.0)).child("接入通道"))
+                .child(div().w(px(185.0)).child("边缘落点 & 出站 BGP 参考"))
+                .child(div().w(px(98.0)).child("端到端延迟"))
+                .child(div().w(px(185.0)).child("路由与地区结论")),
         );
 
         if visible_services.is_empty() {
@@ -3358,7 +3507,7 @@ impl NetworkDoctorView {
                     .text_size(px(12.0))
                     .text_color(pal.fg_muted)
                     .child(if rt.running {
-                        "正在并发执行国内直连 GeoIP、UDP 真实 IP 解析与 MTR 24 跳路由追踪，请稍候 3–6 秒…"
+                        "正在并发探测本地位置、逐跳路由与公开 BGP 骨干参考，请稍候 3–6 秒…"
                     } else {
                         "尚未执行路由线路探测，请点击右上角「立即探测全链路」。"
                     }),
@@ -3376,6 +3525,10 @@ impl NetworkDoctorView {
                     (None, Some(city)) => city.clone(),
                     (None, None) => "--".to_string(),
                 };
+                let bgp_line = svc.bgp_as_path.as_ref().map(|b| {
+                    let chain: Vec<&str> = b.hops.iter().map(|n| n.name.as_str()).collect();
+                    format!("BGP估算：{}", chain.join(" → "))
+                });
                 let ms_line = match (svc.total_ms, svc.direct_ms) {
                     (Some(ms), Some(dms)) => format!("{ms:.0}ms (直连 {dms:.0}ms)"),
                     (Some(ms), None) => format!("{ms:.0} ms"),
@@ -3439,7 +3592,7 @@ impl NetworkDoctorView {
                         )
                         .child(
                             div()
-                                .w(px(135.0))
+                                .w(px(130.0))
                                 .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .text_color(pal.fg_secondary)
@@ -3447,18 +3600,30 @@ impl NetworkDoctorView {
                                 .child(svc.via_mode.clone()),
                         )
                         .child(
-                            div()
-                                .w(px(145.0))
+                            v_flex()
+                                .w(px(185.0))
                                 .flex_shrink_0()
-                                .font_family(mono.clone())
-                                .text_size(px(11.0))
-                                .text_color(pal.cyan)
-                                .truncate()
-                                .child(pop_line),
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.0))
+                                        .text_color(pal.cyan)
+                                        .truncate()
+                                        .child(pop_line),
+                                )
+                                .when_some(bgp_line, |el, bl| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(pal.fg_muted)
+                                            .truncate()
+                                            .child(bl),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .w(px(95.0))
+                                .w(px(98.0))
                                 .flex_shrink_0()
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -3467,7 +3632,7 @@ impl NetworkDoctorView {
                         )
                         .child(
                             h_flex()
-                                .w(px(195.0))
+                                .w(px(185.0))
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_between()
@@ -3493,6 +3658,7 @@ impl NetworkDoctorView {
                                                 == Some(remove_id.as_str())
                                             {
                                                 this.route_focus = None;
+                                                this.route_hop_view_proxy = false;
                                             }
                                             this.engine.send(WorkerCommand::RemoveRouteTarget(
                                                 remove_id.clone(),
@@ -3507,49 +3673,118 @@ impl NetworkDoctorView {
             }
         }
 
-        // Choose MTR hops to display: focused target's multi-hop trace if available, else physical underlay trace
-        let focused_svc = self
-            .route_focus
-            .as_deref()
-            .and_then(|id| rt.services.iter().find(|s| s.id == id));
-        let (hops_title, hops_subtitle, engine_tag, hops_slice): (
-            String,
-            String,
-            String,
-            &[RouteHop],
-        ) = match focused_svc {
-            Some(svc) if !svc.hops.is_empty() => (
-                format!("MTR 逐跳路由追踪 · {} ({})", svc.name, svc.host),
-                format!(
-                    "实测 {} 跳 · 经由 {} · 支持丢包率 / 均值 / 最优 / 峰值统计",
-                    svc.hops.len(),
-                    svc.via_mode
-                ),
-                svc.trace_engine.clone(),
-                &svc.hops,
-            ),
-            _ => {
-                let (title, sub) = if let Some(ref entry) = rt.proxy_entry_geo
-                    && let Some(ref eip) = entry.ip
-                {
-                    let city = entry
-                        .city
-                        .as_deref()
-                        .or(entry.country.as_deref())
-                        .unwrap_or("代理入口");
-                    (
-                        format!("纯 Rust 原生免提权 MTR 逐跳追踪 → 代理入口 {eip} ({city})"),
-                        "已自动从本机连接表识别活跃代理中转/节点入口并穿透 TUN 物理网卡追踪全部国内/跨境骨干跳，0 外部依赖免 sudo".to_string(),
-                    )
-                } else {
-                    (
-                        "纯 Rust 原生免提权 MTR 逐跳追踪 (并发 28 跳 · 0 外部依赖)".to_string(),
-                        "无需安装 mtr 或 sudo 密码，并发探测 28 跳 × 4 轮计算 Loss% / Avg / Best / Wrst / StDev，自动穿透 TUN 识别 CN2 GIA / 9929 / 163 / CMI".to_string(),
-                    )
-                };
-                (title, sub, rt.trace_engine.clone(), &rt.underlay_hops)
-            }
+        // Dual-path hop selection: Proxy underlay vs Direct physical comparison
+        let hops_slice: &[RouteHop] = if show_direct_view {
+            focused_svc.map(|s| s.hops.as_slice()).unwrap_or(&[])
+        } else {
+            &rt.underlay_hops
         };
+
+        let relay_city = rt
+            .proxy_entry_geo
+            .as_ref()
+            .and_then(|g| g.city.as_deref().or(g.country.as_deref()))
+            .unwrap_or("代理入口");
+        let egress_city_str = match (&rt.egress_geo.city, &rt.egress_geo.country) {
+            (Some(c), Some(cc)) => format!("{c} ({cc})"),
+            (None, Some(cc)) => cc.clone(),
+            (Some(c), None) => c.clone(),
+            _ => "海外落地".to_string(),
+        };
+
+        let (hops_title, hops_callout): (String, String) = if show_direct_view
+            && let Some(svc) = focused_svc
+        {
+            (
+                format!("逐跳路由明细 · 物理直连对照 ({})", svc.name),
+                format!(
+                    "绕开代理的物理网卡直连路径（不经过 {relay_city} 中转与 {egress_city_str} 落地）：展示从本机直达 {} 真实机房的 {} 跳路由；想看走代理前半段及出站 BGP 参考，请切换「代理前半段」。",
+                    svc.host,
+                    svc.hops.len()
+                ),
+            )
+        } else if let Some(ref entry) = rt.proxy_entry_geo
+            && let Some(ref eip) = entry.ip
+        {
+            (
+                format!("逐跳路由明细 · 代理前半段 (至 {relay_city} {eip})"),
+                format!(
+                    "当前走代理时的可观测前半段（本机 → {relay_city} 中转入口 {eip}）；进入中转入口后封装为加密专线直达 {egress_city_str}，隧道内部机房跳数对外部不可见。"
+                ),
+            )
+        } else {
+            (
+                "逐跳路由明细".to_string(),
+                "展示本机物理网卡逐跳路径、延迟抖动与丢包状态（已自动识别企业内网与中间路由器限速）。"
+                    .to_string(),
+            )
+        };
+
+        // Smart direct-route optimization tip when physical direct RTT beats proxy RTT by >= 15ms
+        let direct_advice: Option<(String, String)> = focused_svc.and_then(|svc| {
+            let direct_rtt = svc.direct_ms?;
+            let proxy_rtt = svc.total_ms?;
+            if direct_rtt + 15.0 < proxy_rtt {
+                let saved = proxy_rtt - direct_rtt;
+                let msg = format!(
+                    "绕开代理物理直连 {} 仅需 {:.0} ms，比当前代理通道（{:.0} ms）快 {:.0} ms，建议在代理规则中为 {} 配置 DIRECT 直连。",
+                    svc.name, direct_rtt, proxy_rtt, saved, svc.host
+                );
+                Some((svc.host.clone(), msg))
+            } else {
+                None
+            }
+        });
+
+        // Dual-path switcher + city collapse buttons
+        let mut hop_controls = h_flex().items_center().gap(px(5.0)).flex_wrap();
+        if has_direct_hops && let Some(svc) = focused_svc {
+            let proxy_btn = UiButton::new("btn-hop-view-proxy", pal)
+                .xsmall()
+                .label(format!("代理前半段 ({}跳)", rt.underlay_hops.len()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.route_hop_view_proxy = true;
+                    cx.notify();
+                }));
+            let direct_btn = UiButton::new("btn-hop-view-direct", pal)
+                .xsmall()
+                .label(format!(
+                    "物理直连对照 ({} · {}跳)",
+                    svc.name,
+                    svc.hops.len()
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.route_hop_view_proxy = false;
+                    cx.notify();
+                }));
+            hop_controls = hop_controls
+                .child(if !show_direct_view {
+                    proxy_btn.primary_outline().build()
+                } else {
+                    proxy_btn.ghost().build()
+                })
+                .child(if show_direct_view {
+                    direct_btn.primary_outline().build()
+                } else {
+                    direct_btn.ghost().build()
+                });
+        }
+        let collapse_btn = UiButton::new("btn-hop-collapse", pal)
+            .xsmall()
+            .label(if self.route_collapse_city {
+                "展开全部跃点"
+            } else {
+                "按城市折叠"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.route_collapse_city = !this.route_collapse_city;
+                cx.notify();
+            }));
+        hop_controls = hop_controls.child(if self.route_collapse_city {
+            collapse_btn.primary_outline().build()
+        } else {
+            collapse_btn.outline().build()
+        });
 
         let max_hop_ms = hops_slice
             .iter()
@@ -3566,14 +3801,38 @@ impl NetworkDoctorView {
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.fg_muted)
-                .child(div().w(px(38.0)).child("Hop"))
-                .child(div().w(px(128.0)).child("跃点 IP"))
-                .child(div().w(px(115.0)).child("城市 / 地区"))
+                .child(div().w(px(54.0)).child("Hop"))
+                .child(div().w(px(136.0)).child("跃点 IP"))
+                .child(div().w(px(130.0)).child("城市 / 地区"))
                 .child(div().flex_1().min_w_0().child("ASN / 运营商"))
-                .child(div().w(px(95.0)).child("线路标签"))
-                .child(div().w(px(60.0)).child("Loss%"))
-                .child(div().w(px(210.0)).child("Avg (Best/Wrst · ±StDev)")),
+                .child(div().w(px(110.0)).child("阶段 / 标签"))
+                .child(div().w(px(82.0)).child("丢包状态"))
+                .child(div().w(px(195.0)).child("延迟 (最优/峰值 · ±抖动)")),
         );
+
+        let hop_group_key = |h: &RouteHop| -> String {
+            if h.ip.is_none() {
+                "__timeout__".to_string()
+            } else if h.is_private || h.hop == 1 {
+                "本机局域网 / 企业内网".to_string()
+            } else if h.is_fake_ip {
+                "虚拟 TUN 网卡".to_string()
+            } else {
+                match (&h.city, &h.country) {
+                    (Some(c), Some(cc)) => {
+                        let base = c
+                            .trim_end_matches("湾仔")
+                            .trim_end_matches("九龙")
+                            .trim_start_matches("Central ")
+                            .trim();
+                        format!("{} · {cc}", if base.is_empty() { c.as_str() } else { base })
+                    }
+                    (Some(c), None) => c.clone(),
+                    (None, Some(cc)) => cc.clone(),
+                    _ => "--".to_string(),
+                }
+            }
+        };
 
         if hops_slice.is_empty() {
             hops_table = hops_table.child(
@@ -3583,20 +3842,215 @@ impl NetworkDoctorView {
                     .text_size(px(12.0))
                     .text_color(pal.fg_muted)
                     .child(if rt.running {
-                        "正在执行 ICMP MTR 多跳探测与批量 GeoIP 归属解析…"
+                        "正在追踪逐跳路径并解析节点归属…"
                     } else {
                         "暂无逐跳路由数据，点击「立即探测全链路」开始追踪。"
                     }),
             );
+        } else if self.route_collapse_city {
+            // Group consecutive hops sharing the same city / private zone
+            struct HopGroup<'a> {
+                key: String,
+                title: String,
+                items: Vec<(usize, &'a RouteHop)>,
+            }
+            let mut groups: Vec<HopGroup<'_>> = Vec::new();
+            for (idx, h) in hops_slice.iter().enumerate() {
+                let key = hop_group_key(h);
+                let title = if key == "__timeout__" {
+                    "禁 ICMP 中间节点".to_string()
+                } else {
+                    key.clone()
+                };
+                if let Some(last) = groups.last_mut()
+                    && last.key == key
+                {
+                    last.items.push((idx, h));
+                } else {
+                    groups.push(HopGroup {
+                        key,
+                        title,
+                        items: vec![(idx, h)],
+                    });
+                }
+            }
+            for (gi, g) in groups.into_iter().enumerate() {
+                let first_h = g.items.first().map(|(_, h)| h.hop).unwrap_or(0);
+                let last_h = g.items.last().map(|(_, h)| h.hop).unwrap_or(0);
+                let hop_span = if first_h == last_h {
+                    format!("#{first_h:02}")
+                } else {
+                    format!("#{first_h:02}–#{last_h:02}")
+                };
+                let ips: Vec<&str> = g
+                    .items
+                    .iter()
+                    .filter_map(|(_, h)| h.ip.as_deref())
+                    .collect();
+                let ip_summary = match ips.as_slice() {
+                    [] => "* (不响应探测)".to_string(),
+                    [only] => (*only).to_string(),
+                    [first, .., last] => format!("{first} … {last}"),
+                };
+                let min_rtt = g
+                    .items
+                    .iter()
+                    .filter_map(|(_, h)| h.rtt_ms)
+                    .reduce(f64::min);
+                let max_rtt = g
+                    .items
+                    .iter()
+                    .filter_map(|(_, h)| h.rtt_ms)
+                    .reduce(f64::max);
+                let rtt_summary = match (min_rtt, max_rtt) {
+                    (Some(a), Some(b)) if (b - a).abs() >= 0.3 => format!("{a:.1} – {b:.1} ms"),
+                    (Some(a), _) => format!("{a:.1} ms"),
+                    _ => "--".to_string(),
+                };
+                let asn_summary = g
+                    .items
+                    .iter()
+                    .find_map(|(_, h)| h.asn.as_deref())
+                    .unwrap_or("--")
+                    .to_string();
+                let tag_summary = g
+                    .items
+                    .iter()
+                    .find_map(|(_, h)| h.carrier_tag.as_deref())
+                    .unwrap_or("")
+                    .to_string();
+                let any_loss = g.items.iter().any(|(_, h)| {
+                    h.loss_pct
+                        .unwrap_or(if h.ip.is_some() { 0.0 } else { 100.0 })
+                        > 0.0
+                });
+                let all_rl = g.items.iter().all(|(idx, h)| {
+                    let l = h
+                        .loss_pct
+                        .unwrap_or(if h.ip.is_some() { 0.0 } else { 100.0 });
+                    l == 0.0 || is_hop_rate_limited(hops_slice, *idx)
+                });
+                let (loss_tone, loss_label) = if !any_loss {
+                    (BadgeTone::Success, "0%".to_string())
+                } else if all_rl {
+                    (BadgeTone::Neutral, "限速 (正常)".to_string())
+                } else {
+                    (BadgeTone::Warning, "有丢包".to_string())
+                };
+                let is_priv = g.items.first().is_some_and(|(_, h)| h.is_private);
+
+                hops_table = hops_table.child(
+                    h_flex()
+                        .id(SharedString::from(format!("hop-grp-{gi}")))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(pal.inset_bg.opacity(0.70))
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.row_hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.route_collapse_city = false;
+                            cx.notify();
+                        }))
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(11.5))
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.primary)
+                                .child(hop_span),
+                        )
+                        .child(
+                            div()
+                                .w(px(136.0))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .truncate()
+                                .child(format!("{ip_summary} ({}跳)", g.items.len())),
+                        )
+                        .child(
+                            div()
+                                .w(px(130.0))
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.fg)
+                                .truncate()
+                                .child(g.title),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(pal.fg_muted)
+                                .truncate()
+                                .child(asn_summary),
+                        )
+                        .child(div().w(px(110.0)).flex_shrink_0().when(
+                            !tag_summary.is_empty(),
+                            |el| {
+                                el.child(soft_badge(
+                                    if is_priv {
+                                        BadgeTone::Neutral
+                                    } else {
+                                        BadgeTone::Info
+                                    },
+                                    tag_summary,
+                                    None,
+                                    pal,
+                                ))
+                            },
+                        ))
+                        .child(
+                            div()
+                                .w(px(82.0))
+                                .flex_shrink_0()
+                                .child(soft_badge(loss_tone, loss_label, None, pal)),
+                        )
+                        .child(
+                            div()
+                                .w(px(195.0))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_size(px(11.0))
+                                .text_color(pal.fg_secondary)
+                                .child(rtt_summary),
+                        ),
+                );
+            }
         } else {
-            for hop in hops_slice {
+            let group_keys: Vec<String> = hops_slice.iter().map(&hop_group_key).collect();
+            for (idx, hop) in hops_slice.iter().enumerate() {
                 let loc = match (&hop.city, &hop.country) {
                     (Some(c), Some(cc)) => format!("{c} · {cc}"),
                     (Some(c), None) => c.clone(),
                     (None, Some(cc)) => cc.clone(),
-                    (None, None) if hop.is_private => "本机局域网".to_string(),
+                    (None, None) if hop.is_private || hop.hop == 1 => {
+                        "本机局域网 / 企业内网".to_string()
+                    }
                     (None, None) if hop.is_fake_ip => "虚拟 TUN 网卡".to_string(),
-                    _ => "--".to_string(),
+                    _ => "中间节点 (不响应探测)".to_string(),
+                };
+                let role_hint = if hop.ip.is_none() || hop.is_private {
+                    None
+                } else if idx + 1 == hops_slice.len() {
+                    Some("终点机房")
+                } else {
+                    let prev_same = idx > 0 && group_keys[idx - 1] == group_keys[idx];
+                    let next_same =
+                        idx + 1 < group_keys.len() && group_keys[idx + 1] == group_keys[idx];
+                    match (prev_same, next_same) {
+                        (false, true) => Some("入境对接"),
+                        (true, true) => Some("同城转发"),
+                        (true, false) => Some("出海核心"),
+                        (false, false) => None,
+                    }
                 };
                 let tag_tone = match hop.carrier_tag.as_deref() {
                     Some("CN2 GIA/GT" | "联通 9929") => BadgeTone::Success,
@@ -3608,13 +4062,7 @@ impl NetworkDoctorView {
                 let loss_val = hop
                     .loss_pct
                     .unwrap_or(if hop.ip.is_some() { 0.0 } else { 100.0 });
-                let loss_color = if loss_val >= 50.0 {
-                    pal.danger
-                } else if loss_val > 0.0 {
-                    pal.warning
-                } else {
-                    pal.success
-                };
+                let rate_limited = is_hop_rate_limited(hops_slice, idx);
                 let rtt_text = match (hop.rtt_ms, hop.best_ms, hop.worst_ms, hop.stdev_ms) {
                     (Some(avg), Some(best), Some(wrst), Some(sd))
                         if (wrst - best).abs() >= 0.2 || sd >= 0.1 =>
@@ -3625,96 +4073,356 @@ impl NetworkDoctorView {
                     _ => "*".to_string(),
                 };
 
-                hops_table =
-                    hops_table.child(
-                        h_flex()
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(6.5))
-                            .rounded(px(6.0))
-                            .bg(pal.inset_bg.opacity(0.45))
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(11.5))
-                            .child(
-                                div()
-                                    .w(px(38.0))
-                                    .flex_shrink_0()
-                                    .font_family(mono.clone())
-                                    .text_color(pal.fg_muted)
-                                    .child(format!("#{:02}", hop.hop)),
+                let tag_label = match (hop.carrier_tag.as_deref(), role_hint) {
+                    (Some(t), Some(r)) => Some(format!("{t} · {r}")),
+                    (Some(t), None) => Some(t.to_string()),
+                    (None, Some(r)) => Some(r.to_string()),
+                    (None, None) => None,
+                };
+
+                hops_table = hops_table.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .rounded(px(6.0))
+                        .bg(pal.inset_bg.opacity(0.45))
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(11.5))
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_color(pal.fg_muted)
+                                .child(format!("#{:02}", hop.hop)),
+                        )
+                        .child(
+                            div()
+                                .w(px(136.0))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_color(if hop.ip.is_some() {
+                                    pal.fg
+                                } else {
+                                    pal.fg_muted
+                                })
+                                .child(hop.ip.clone().unwrap_or_else(|| "* (禁 ICMP)".to_string())),
+                        )
+                        .child(
+                            div()
+                                .w(px(130.0))
+                                .flex_shrink_0()
+                                .text_color(pal.fg_secondary)
+                                .truncate()
+                                .child(loc),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(pal.fg_muted)
+                                .truncate()
+                                .child(hop.asn.clone().unwrap_or_else(|| "--".to_string())),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.0))
+                                .flex_shrink_0()
+                                .when_some(tag_label, |el, tag| {
+                                    el.child(soft_badge(tag_tone, tag, None, pal))
+                                }),
+                        )
+                        .child(div().w(px(82.0)).flex_shrink_0().child(if rate_limited {
+                            soft_badge(
+                                BadgeTone::Neutral,
+                                format!("限速 ({loss_val:.0}%)"),
+                                Some(mono.clone()),
+                                pal,
                             )
-                            .child(
-                                div()
-                                    .w(px(128.0))
-                                    .flex_shrink_0()
-                                    .font_family(mono.clone())
-                                    .text_color(if hop.ip.is_some() {
-                                        pal.fg
-                                    } else {
-                                        pal.fg_muted
-                                    })
-                                    .child(
-                                        hop.ip
-                                            .clone()
-                                            .unwrap_or_else(|| "* (禁 ICMP / 超时)".to_string()),
-                                    ),
+                        } else if loss_val >= 50.0 {
+                            soft_badge(
+                                BadgeTone::Danger,
+                                format!("{loss_val:.0}%"),
+                                Some(mono.clone()),
+                                pal,
                             )
-                            .child(
-                                div()
-                                    .w(px(115.0))
-                                    .flex_shrink_0()
-                                    .text_color(pal.fg_secondary)
-                                    .truncate()
-                                    .child(loc),
+                        } else if loss_val > 0.0 {
+                            soft_badge(
+                                BadgeTone::Warning,
+                                format!("{loss_val:.0}%"),
+                                Some(mono.clone()),
+                                pal,
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(pal.fg_muted)
-                                    .truncate()
-                                    .child(hop.asn.clone().unwrap_or_else(|| "--".to_string())),
-                            )
-                            .child(
-                                div()
-                                    .w(px(95.0))
-                                    .flex_shrink_0()
-                                    .when_some(hop.carrier_tag.clone(), |el, tag| {
-                                        el.child(soft_badge(tag_tone, tag, None, pal))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(60.0))
-                                    .flex_shrink_0()
-                                    .font_family(mono.clone())
-                                    .text_size(px(11.0))
-                                    .text_color(loss_color)
-                                    .child(format!("{loss_val:.0}%")),
-                            )
-                            .child(
-                                h_flex()
-                                    .w(px(210.0))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().w(px(56.0)).child(charts::dns_latency_bar(
+                        } else {
+                            soft_badge(BadgeTone::Success, "0%", Some(mono.clone()), pal)
+                        }))
+                        .child(
+                            h_flex()
+                                .w(px(195.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div().w(px(52.0)).child(charts::dns_latency_bar(
                                         hop.rtt_ms, max_hop_ms, pal,
-                                    )))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .font_family(mono.clone())
-                                            .text_size(px(10.5))
-                                            .text_color(pal.fg_secondary)
-                                            .truncate()
-                                            .child(rtt_text),
-                                    ),
-                            ),
-                    );
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(pal.fg_secondary)
+                                        .truncate()
+                                        .child(rtt_text),
+                                ),
+                        ),
+                );
             }
         }
+
+        // Append encrypted proxy tunnel bridge row when viewing proxy underlay hops
+        if !show_direct_view
+            && let Some(ref entry) = rt.proxy_entry_geo
+            && let (Some(eip), Some(eg_ip)) = (entry.ip.as_deref(), rt.egress_geo.ip.as_deref())
+            && eip != eg_ip
+        {
+            let dest_hint = focused_svc
+                .map(|s| format!(" → {} ({})", s.name, fmt_ms(s.total_ms)))
+                .unwrap_or_else(|| " → 目标 AI 服务 / 域名".to_string());
+            hops_table = hops_table.child(
+                h_flex()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(pal.warning.opacity(if pal.is_dark { 0.09 } else { 0.12 }))
+                    .border_1()
+                    .border_color(pal.warning.opacity(0.45))
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(px(11.5))
+                    .child(
+                        div()
+                            .w(px(54.0))
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.warning)
+                            .child("⇢"),
+                    )
+                    .child(
+                        div()
+                            .w(px(136.0))
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .text_color(pal.warning)
+                            .truncate()
+                            .child(format!("{eip} ⇢ {eg_ip}")),
+                    )
+                    .child(
+                        div()
+                            .w(px(130.0))
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.warning)
+                            .truncate()
+                            .child(format!("{relay_city} ⇢ {egress_city_str}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(pal.fg_secondary)
+                            .truncate()
+                            .child(format!("代理加密专线隧道（机房内部跳不可透视）{dest_hint}")),
+                    )
+                    .child(div().w(px(110.0)).flex_shrink_0().child(soft_badge(
+                        BadgeTone::Warning,
+                        "加密专线",
+                        None,
+                        pal,
+                    )))
+                    .child(div().w(px(82.0)).flex_shrink_0().child(soft_badge(
+                        BadgeTone::Success,
+                        "连通",
+                        None,
+                        pal,
+                    )))
+                    .child(
+                        div()
+                            .w(px(195.0))
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .text_color(pal.warning)
+                            .child(
+                                focused_svc
+                                    .map(|s| fmt_ms(s.total_ms))
+                                    .unwrap_or_else(|| "--".to_string()),
+                            ),
+                    ),
+            );
+        }
+
+        // Public BGP AS-Path inference section (dynamically adapts to any egress country/ASN: TW, KR, US, JP, EU...)
+        let bgp_targets: Vec<_> = match focused_svc {
+            Some(s) if s.bgp_as_path.is_some() => vec![s],
+            None => rt
+                .services
+                .iter()
+                .filter(|s| s.bgp_as_path.is_some())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let bgp_section = (!bgp_targets.is_empty()).then(|| {
+            let eg_asn = rt.egress_geo.asn.as_deref().unwrap_or("--");
+            let mut panel = v_flex()
+                .w_full()
+                .mt(px(6.0))
+                .p(px(12.0))
+                .gap(px(10.0))
+                .rounded(px(10.0))
+                .bg(pal.well_bg)
+                .border_1()
+                .border_color(pal.border_strong)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.fg)
+                                .child(format!(
+                                    "出站段国际骨干路径参考（当前落地：{egress_city_str} · {eg_asn} ⇢ 目标服务）"
+                                )),
+                        )
+                        .child(soft_badge(
+                            BadgeTone::Warning,
+                            "公开 BGP 推演 · 仅供参考",
+                            None,
+                            pal,
+                        )),
+                )
+                .child(alert_banner(
+                    AlertKind::Warning,
+                    Some("可能与代理服务器实际出站路由不同（仅供参考）".to_string()),
+                    format!(
+                        "由于本机无法穿透远程代理服务器探测后段路由器，以下运营商层级路径基于全球公开 BGP 路由表（RIPEstat）及当前落地运营商（{eg_asn}）公开互联关系推演，代理商实际路由策略或私有专线可能与此不同。"
+                    ),
+                    pal,
+                ));
+
+            for svc in bgp_targets {
+                let Some(ref b) = svc.bgp_as_path else {
+                    continue;
+                };
+                let mut chain_row = h_flex().w_full().items_center().gap(px(6.0)).flex_wrap();
+                for (ni, node) in b.hops.iter().enumerate() {
+                    if ni > 0 {
+                        chain_row = chain_row.child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(pal.primary)
+                                .child("⇢"),
+                        );
+                    }
+                    let border_c = if ni == 0 {
+                        pal.cyan.opacity(0.65)
+                    } else if ni + 1 == b.hops.len() {
+                        pal.warning.opacity(0.65)
+                    } else {
+                        pal.primary.opacity(0.45)
+                    };
+                    chain_row = chain_row.child(
+                        v_flex()
+                            .min_w(px(148.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .gap(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(pal.inset_bg)
+                            .border_1()
+                            .border_color(border_c)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.fg)
+                                            .child(node.asn.clone()),
+                                    )
+                                    .child(soft_badge(
+                                        BadgeTone::Neutral,
+                                        node.role.clone(),
+                                        None,
+                                        pal,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.fg_secondary)
+                                    .child(node.name.clone()),
+                            )
+                            .when_some(node.city.clone(), |el, city| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(pal.fg_muted)
+                                        .child(city),
+                                )
+                            }),
+                    );
+                }
+
+                panel = panel.child(
+                    v_flex()
+                        .w_full()
+                        .pt(px(8.0))
+                        .gap(px(6.0))
+                        .border_t_1()
+                        .border_color(pal.border_subtle)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child(format!("{} ({})", svc.name, svc.host)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.fg_muted)
+                                        .child(format!(
+                                            "{} · 来源：{}",
+                                            b.match_type, b.rrc_location
+                                        )),
+                                ),
+                        )
+                        .child(chain_row),
+                );
+            }
+            panel
+        });
 
         v_flex()
             .w_full()
@@ -3780,7 +4488,7 @@ impl NetworkDoctorView {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.fg_muted)
-                                            .child("光点表示流量方向；点击右侧任意服务/自定义域名卡片可聚焦其 MTR 多跳路由详情"),
+                                            .child("光点表示流量方向；点击右侧任意服务/自定义域名卡片可聚焦其逐跳路径与 BGP 骨干参考"),
                                     ),
                             )
                             .child(
@@ -3788,7 +4496,7 @@ impl NetworkDoctorView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(soft_badge(BadgeTone::Info, "本机/局域网", None, pal))
-                                    .child(soft_badge(BadgeTone::Purple, "代理/骨干", None, pal))
+                                    .child(soft_badge(BadgeTone::Purple, "代理/中转", None, pal))
                                     .child(soft_badge(BadgeTone::Warning, "Antigravity", None, pal))
                                     .child(soft_badge(BadgeTone::Primary, "Claude", None, pal))
                                     .child(soft_badge(BadgeTone::Success, "Codex / 自定义", None, pal)),
@@ -3796,39 +4504,7 @@ impl NetworkDoctorView {
                     )
                     .child(flow_chart),
             )
-            // Card 2: Global Dot-Matrix Arc Map
-            .child(
-                surface_card(pal)
-                    .gap(px(10.0))
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(section_heading(
-                                IconName::Globe,
-                                pal.primary,
-                                "全球链路一览 · 地理跨洋路径",
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(pal.fg_muted)
-                                    .child("自动绘制「本机真实城市 → MTR 实测骨干中继城市 → 代理中转入口 → 海外落地 → 目标服务源站」多跳地理弧线"),
-                            ),
-                    )
-                    .child(global_map),
-            )
-            // Card 3: Service comparison table
-            .child(
-                surface_card(pal)
-                    .gap(px(10.0))
-                    .child(section_heading(
-                        IconName::Bot,
-                        pal.primary,
-                        "全目标线路明细对比（支持随时增删自定义域名）",
-                    ))
-                    .child(svc_table),
-            )
-            // Card 4: MTR Hop-by-hop Trace
+            // Card 2: Zoomable Global Dot-Matrix Arc Map
             .child(
                 surface_card(pal)
                     .gap(px(10.0))
@@ -3843,27 +4519,87 @@ impl NetworkDoctorView {
                                 v_flex()
                                     .gap(px(2.0))
                                     .child(section_heading(
-                                        IconName::SquareTerminal,
-                                        pal.cyan,
-                                        &hops_title,
+                                        IconName::Globe,
+                                        pal.primary,
+                                        "全球链路一览 · 可缩放地理路径",
                                     ))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.fg_muted)
-                                            .child(hops_subtitle),
+                                            .child("⌘+滚轮缩放 · 左键拖拽平移 · 双击复位 · 自动适配任意落地国家/地区"),
                                     ),
                             )
-                            .when(!engine_tag.is_empty(), |el| {
-                                el.child(soft_badge(
-                                    BadgeTone::Info,
-                                    engine_tag,
-                                    Some(mono.clone()),
-                                    pal,
-                                ))
-                            }),
+                            .child(map_controls),
                     )
-                    .child(hops_table),
+                    .child(global_map),
+            )
+            // Card 3: Service comparison table
+            .child(
+                surface_card(pal)
+                    .gap(px(10.0))
+                    .child(section_heading(
+                        IconName::Bot,
+                        pal.primary,
+                        "全目标线路明细对比（支持随时增删自定义域名）",
+                    ))
+                    .child(svc_table),
+            )
+            // Card 4: Hop-by-hop Trace + Dual-Path Switcher + City Grouping + Public BGP Backbone Reference
+            .child(
+                surface_card(pal)
+                    .gap(px(10.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(section_heading(
+                                IconName::SquareTerminal,
+                                pal.cyan,
+                                &hops_title,
+                            ))
+                            .child(hop_controls),
+                    )
+                    .when_some(direct_advice, |el, (host_copy, msg)| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(div().flex_1().min_w_0().child(alert_banner(
+                                    AlertKind::Success,
+                                    Some("发现更优物理直连路径".to_string()),
+                                    msg,
+                                    pal,
+                                )))
+                                .child(
+                                    UiButton::new("btn-copy-direct-rule", pal)
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::Copy)
+                                        .label("复制直连规则")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let rule = format!("DOMAIN-SUFFIX,{host_copy},DIRECT");
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                rule.clone(),
+                                            ));
+                                            this.show_toast(
+                                                AlertKind::Success,
+                                                format!("已复制直连规则：{rule}"),
+                                                cx,
+                                            );
+                                        }))
+                                        .build(),
+                                ),
+                        )
+                    })
+                    .child(alert_banner(AlertKind::Info, None, hops_callout, pal))
+                    .child(hops_table)
+                    .when_some(bgp_section, |el, sec| el.child(sec)),
             )
     }
 

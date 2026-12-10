@@ -14,9 +14,11 @@ use crate::collectors::probe::{
     is_google_sorry_location, is_location_not_supported_error, parse_ping_rtt_ms,
 };
 use crate::collectors::route::{
-    classify_hop_ip, cn_city_coords, compute_mtr_hop_stats, extract_iata_from_pop, iata_pop_geo,
+    BGP_DISCLAIMER, classify_hop_ip, cn_city_coords, compute_mtr_hop_stats, extract_iata_from_pop,
+    haversine_km, iata_pop_geo, infer_bgp_route_hint, is_hop_physically_bogus, is_hop_rate_limited,
     parse_icmp_mtr_reply, parse_ipip_local_geo, parse_macos_netstat_proxy_entry, parse_mtr_report,
-    parse_traceroute_output, parse_windows_netstat_proxy_entry, summarize_backbone_tag,
+    parse_ripestat_looking_glass, parse_ripestat_neighbours, parse_traceroute_output,
+    parse_windows_netstat_proxy_entry, summarize_backbone_tag,
 };
 use crate::collectors::system::{
     is_tun_interface, normalize_mac, parse_macos_tun_interfaces, parse_windows_dns_servers,
@@ -30,8 +32,9 @@ use crate::diagnostics::{
     compute_ping_stats, count_co_channel_neighbors, evaluate_diagnostics, recommend_5g_channel,
 };
 use crate::model::{
-    APP_VERSION, BlameOwner, NearbyAp, PingSample, PingStats, ProxyAudit, RouteHop, RouterInfo,
-    Severity, TelemetryState, WifiBand, WifiStatus, app_about_summary, app_version_tag,
+    APP_VERSION, BlameOwner, GeoPoint, NearbyAp, PingSample, PingStats, ProxyAudit, RouteHop,
+    RouterInfo, ServiceRouteSummary, Severity, TelemetryState, WifiBand, WifiStatus,
+    app_about_summary, app_version_tag,
 };
 use crate::storage::resolve_data_dir_with;
 use crate::ui::charts::{extract_map_waypoints, project_pacific};
@@ -875,7 +878,7 @@ tcp4       0      0  192.168.1.10.50116     1.1.1.1.80             ESTABLISHED  
         Some("120.220.45.88")
     );
 
-    // 9) Multi-hop map waypoint deduplication & ordering invariants
+    // 9) Multi-hop map waypoint deduplication, Guangzhou/HK separation & speed-of-light guard
     let mk_hop =
         |hop: u8, city: &str, cc: &str, la: f64, lo: f64, rtt: f64, priv_ip: bool| RouteHop {
             hop,
@@ -896,20 +899,127 @@ tcp4       0      0  192.168.1.10.50116     1.1.1.1.80             ESTABLISHED  
             is_private: priv_ip,
             is_fake_ip: false,
         };
+    let beijing = (39.90, 116.41);
+    let bogus_columbus = mk_hop(2, "Columbus", "US", 39.98, -82.90, 4.5, false);
+    let bogus_mobile_gz = mk_hop(8, "Guangzhou", "CN", 23.13, 113.26, 14.0, false);
+    let valid_gz = mk_hop(14, "广州", "CN", 23.13, 113.26, 48.0, false);
+    let valid_hk = mk_hop(12, "香港", "HK", 22.31, 114.17, 60.0, false);
+    let valid_sg = mk_hop(15, "新加坡", "SG", 1.35, 103.82, 80.0, false);
+    assert!(haversine_km(39.90, 116.41, 39.98, -82.90) > 10_000.0);
+    assert!(is_hop_physically_bogus(&bogus_columbus, beijing));
+    assert!(is_hop_physically_bogus(&bogus_mobile_gz, beijing));
+    assert!(!is_hop_physically_bogus(&valid_gz, beijing));
+    assert!(!is_hop_physically_bogus(&valid_hk, beijing));
+    assert!(!is_hop_physically_bogus(&valid_sg, beijing));
+
     let sample_hops = vec![
-        mk_hop(1, "局域网", "CN", 39.90, 116.41, 1.0, true), // private -> skipped
-        mk_hop(2, "北京", "CN", 39.91, 116.40, 4.0, false),  // colocated with start -> skipped
-        mk_hop(3, "济南", "CN", 36.65, 117.12, 12.0, false), // distinct -> kept (#1)
-        mk_hop(4, "济南", "CN", 36.70, 117.15, 13.0, false), // duplicate city -> skipped
-        mk_hop(5, "上海", "CN", 31.23, 121.47, 22.0, false), // distinct -> kept (#2)
-        mk_hop(6, "广州", "CN", 23.13, 113.26, 35.0, false), // distinct -> kept (#3)
-        mk_hop(7, "台北", "TW", 25.03, 121.56, 48.0, false), // colocated with end -> skipped
+        mk_hop(1, "Columbus", "US", 39.98, -82.90, 4.0, false), // hop #1 -> skipped
+        bogus_columbus,                                         // speed-of-light bogus -> skipped
+        mk_hop(3, "北京", "CN", 39.91, 116.40, 4.0, false),     // colocated with start -> skipped
+        mk_hop(4, "济南", "CN", 36.65, 117.12, 12.0, false),    // distinct -> kept (#1)
+        mk_hop(5, "济南", "CN", 36.70, 117.15, 13.0, false),    // duplicate city -> skipped
+        valid_gz,                                               // Guangzhou -> kept (#2)
+        valid_hk, // Hong Kong (~130km from GZ) -> kept (#3)!
+        valid_sg, // Singapore -> kept (#4)
+        mk_hop(16, "台北", "TW", 25.03, 121.56, 48.0, false), // colocated with end -> skipped
     ];
-    let wps = extract_map_waypoints(&sample_hops, (39.90, 116.41), Some((25.03, 121.56)));
-    assert_eq!(wps.len(), 3);
+    let wps = extract_map_waypoints(&sample_hops, beijing, Some((25.03, 121.56)));
+    assert_eq!(wps.len(), 4);
     assert_eq!(wps[0].0, "济南");
-    assert_eq!(wps[1].0, "上海");
-    assert_eq!(wps[2].0, "广州");
+    assert_eq!(wps[1].0, "广州");
+    assert_eq!(wps[2].0, "香港 (HK)");
+    assert_eq!(wps[3].0, "新加坡 (SG)");
+
+    // 10) Intermediate router ICMP rate-limit classification
+    let mut rl_hops = vec![
+        mk_hop(1, "内网", "CN", 39.90, 116.41, 4.0, true),
+        mk_hop(2, "骨干", "CN", 39.90, 116.41, 14.0, false),
+        mk_hop(3, "终点", "SG", 1.35, 103.82, 70.0, false),
+    ];
+    rl_hops[1].loss_pct = Some(50.0);
+    rl_hops[2].loss_pct = Some(0.0);
+    assert!(is_hop_rate_limited(&rl_hops, 1));
+    assert!(!is_hop_rate_limited(&rl_hops, 2));
+    rl_hops[2].loss_pct = Some(50.0);
+    assert!(!is_hop_rate_limited(&rl_hops, 1));
+    assert!(!is_hop_rate_limited(&rl_hops, 2));
+
+    // 11) Dynamic public BGP AS-Path inference across arbitrary egress nodes (TW, KR, US)
+    let nbr_json =
+        r#"{"data":{"neighbours":[{"asn":13335,"type":"right"},{"asn":2914,"type":"left"}]}}"#;
+    let nbrs = parse_ripestat_neighbours(nbr_json);
+    assert_eq!(nbrs.len(), 2);
+    let lg_json = r#"{"data":{"rrcs":[{"location":"Singapore, SG","peers":[{"as_path":"18106 2914 2914 15169"}]}]}}"#;
+    let lgs = parse_ripestat_looking_glass(lg_json);
+    assert_eq!(lgs.len(), 1);
+    assert_eq!(lgs[0].1, vec!["18106", "2914", "15169"]);
+
+    let mk_svc = |id: &str, host: &str, pop: Option<&str>| ServiceRouteSummary {
+        id: id.to_string(),
+        builtin: true,
+        name: id.to_string(),
+        host: host.to_string(),
+        resolved_ip: None,
+        is_fake_ip: false,
+        via_mode: "TUN".to_string(),
+        ok: true,
+        status_code: Some(200),
+        total_ms: Some(180.0),
+        direct_ms: None,
+        cdn_pop: pop.map(str::to_string),
+        edge_city: Some("美西".to_string()),
+        edge_country: Some("US".to_string()),
+        edge_lat: Some(37.39),
+        edge_lon: Some(-122.08),
+        google_gl: None,
+        verdict: "ok".to_string(),
+        severity: Severity::Good,
+        trace_engine: String::new(),
+        hops: Vec::new(),
+        bgp_as_path: None,
+    };
+
+    let tw_egress = GeoPoint {
+        ip: Some("36.235.158.218".into()),
+        country: Some("TW".into()),
+        city: Some("Yuanlin".into()),
+        isp: Some("HiNet".into()),
+        asn: Some("AS3462".into()),
+        lat: Some(23.95),
+        lon: Some(120.57),
+    };
+    let claude_hint = infer_bgp_route_hint(
+        &tw_egress,
+        &mk_svc("claude", "api.anthropic.com", Some("CF-TPE")),
+        &nbrs,
+        &[],
+        None,
+    )
+    .expect("TW HiNet -> Claude BGP hint");
+    assert_eq!(claude_hint.source_asn, "AS3462");
+    assert_eq!(claude_hint.disclaimer, BGP_DISCLAIMER);
+    assert!(claude_hint.hops.iter().any(|h| h.asn == "AS13335"));
+
+    let kr_egress = GeoPoint {
+        ip: Some("211.43.192.18".into()),
+        country: Some("KR".into()),
+        city: Some("Seoul".into()),
+        isp: Some("KT".into()),
+        asn: Some("AS4766".into()),
+        lat: Some(37.57),
+        lon: Some(126.98),
+    };
+    let google_hint = infer_bgp_route_hint(
+        &kr_egress,
+        &mk_svc("antigravity", "cloudcode-pa.googleapis.com", None),
+        &nbrs,
+        &lgs,
+        None,
+    )
+    .expect("KR KT -> Google BGP hint");
+    assert_eq!(google_hint.source_asn, "AS4766");
+    assert!(google_hint.hops.iter().any(|h| h.asn == "AS2914"));
+    assert!(google_hint.hops.iter().any(|h| h.asn == "AS15169"));
 
     for _ in 0..500 {
         let lat = -90.0 + (rng.gen_range_usize(1800) as f64) / 10.0;
@@ -923,5 +1033,7 @@ tcp4       0      0  192.168.1.10.50116     1.1.1.1.80             ESTABLISHED  
         let _ = parse_icmp_mtr_reply(noise.as_bytes(), (rng.next_u64() & 0xFFFF) as u16);
         let _ = parse_macos_netstat_proxy_entry(&noise, Some(7890));
         let _ = parse_windows_netstat_proxy_entry(&noise, &noise, Some(7890));
+        let _ = parse_ripestat_neighbours(&noise);
+        let _ = parse_ripestat_looking_glass(&noise);
     }
 }
