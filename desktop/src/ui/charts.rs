@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::{
@@ -19,6 +20,8 @@ use crate::ui::theme::UiPalette;
 /// 2D zoom & pan viewport controller for the interactive Pacific global routing map.
 #[derive(Debug, Clone)]
 pub struct MapViewport {
+    /// True = cropped Pacific-core view (80E..66W, 3x East Asia/US space); false = full 360 world view.
+    pub pacific_core: bool,
     /// Zoom factor in `[1.0, 6.0]`.
     pub zoom: f32,
     /// Normalized viewport center X in `[0.0, 1.0]`.
@@ -34,6 +37,7 @@ pub struct MapViewport {
 impl Default for MapViewport {
     fn default() -> Self {
         Self {
+            pacific_core: true,
             zoom: 1.0,
             cx: 0.5,
             cy: 0.5,
@@ -56,6 +60,11 @@ impl MapViewport {
         self.cx = 0.5;
         self.cy = 0.5;
         self.drag_anchor = None;
+    }
+
+    pub fn set_mode(&mut self, pacific_core: bool) {
+        self.pacific_core = pacific_core;
+        self.reset();
     }
 
     pub fn focus_point(&mut self, nx: f32, ny: f32, zoom: f32) {
@@ -1715,7 +1724,32 @@ const WORLD_DOT_MATRIX: [u64; 26] = [
     0x0000_0000_0000_0000,
 ];
 
-/// Project `(lat, lon)` onto normalized `[0.0, 1.0] × [0.0, 1.0]` Pacific-centered map space.
+/// Check whether `(lat, lon)` sits within the 3x zoomed Pacific-core framing (East Asia -> Americas).
+pub(crate) fn is_in_pacific_core(lat: f64, lon: f64) -> bool {
+    let mut wl = lon % 360.0;
+    if wl < 0.0 {
+        wl += 360.0;
+    }
+    (78.0..=296.0).contains(&wl) && (-14.0..=60.0).contains(&lat)
+}
+
+/// Project `(lat, lon)` onto normalized `[0.0, 1.0] × [0.0, 1.0]` space in either
+/// high-density Pacific-core mode (80E..66W, 58N..-12S) or full 360-degree world mode.
+pub(crate) fn project_map(lat: f64, lon: f64, pacific_core: bool) -> (f32, f32) {
+    if pacific_core {
+        let mut wl = lon % 360.0;
+        if wl < 0.0 {
+            wl += 360.0;
+        }
+        let clamped_lat = lat.clamp(-12.0, 58.0);
+        let nx = ((wl - 80.0) / 214.0).clamp(0.02, 0.98) as f32;
+        let ny = ((58.0 - clamped_lat) / 70.0).clamp(0.04, 0.96) as f32;
+        return (nx, ny);
+    }
+    project_pacific(lat, lon)
+}
+
+/// Project `(lat, lon)` onto normalized `[0.0, 1.0] × [0.0, 1.0]` full-world Pacific-centered map space.
 pub(crate) fn project_pacific(lat: f64, lon: f64) -> (f32, f32) {
     let clamped_lat = lat.clamp(-60.0, 75.0);
     let mut wrapped_lon = lon % 360.0;
@@ -1727,6 +1761,185 @@ pub(crate) fn project_pacific(lat: f64, lon: f64) -> (f32, f32) {
     let nx = ((wrapped_lon + 15.0) / 360.0).clamp(0.03, 0.97) as f32;
     let ny = ((68.0 - clamped_lat) / 122.0).clamp(0.06, 0.94) as f32;
     (nx, ny)
+}
+
+fn point_in_poly(y: f64, x: f64, poly: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for (i, &(yi, xi)) in poly.iter().enumerate() {
+        let (yj, xj) = poly[j];
+        if (yi > y) != (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Cached high-density 104×40 Pacific-core landmass dots `(nx, ny, tier)` where tier: 0=base, 1=mid, 2=lit.
+fn pacific_core_dots() -> &'static [(f32, f32, u8)] {
+    static CACHE: OnceLock<Vec<(f32, f32, u8)>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        const POLYS: &[&[(f64, f64)]] = &[
+            &[
+                (58.0, 80.0),
+                (58.0, 140.0),
+                (54.0, 142.0),
+                (51.0, 141.0),
+                (43.0, 135.0),
+                (40.0, 130.0),
+                (38.0, 129.0),
+                (35.0, 129.0),
+                (35.0, 126.0),
+                (39.0, 124.0),
+                (40.0, 121.0),
+                (38.0, 118.0),
+                (37.0, 122.0),
+                (35.0, 120.0),
+                (31.0, 122.0),
+                (28.0, 121.0),
+                (24.0, 118.0),
+                (22.0, 114.0),
+                (21.0, 109.0),
+                (20.0, 106.0),
+                (16.0, 108.0),
+                (12.0, 109.0),
+                (10.0, 105.0),
+                (13.0, 101.0),
+                (8.0, 100.0),
+                (2.0, 103.0),
+                (1.0, 104.0),
+                (6.0, 100.0),
+                (16.0, 97.0),
+                (17.0, 95.0),
+                (22.0, 91.0),
+                (21.0, 87.0),
+                (16.0, 81.0),
+                (12.0, 80.0),
+                (20.0, 80.0),
+            ],
+            &[
+                (45.0, 142.0),
+                (43.0, 145.0),
+                (41.0, 141.0),
+                (42.0, 140.0),
+                (44.0, 141.0),
+            ],
+            &[
+                (41.0, 141.0),
+                (38.0, 141.0),
+                (35.0, 140.0),
+                (34.0, 136.0),
+                (34.0, 131.0),
+                (35.0, 132.0),
+                (37.0, 137.0),
+                (40.0, 140.0),
+            ],
+            &[(33.5, 130.0), (31.5, 131.0), (31.5, 130.0), (33.0, 129.5)],
+            &[(25.3, 121.7), (21.9, 120.8), (22.7, 120.1), (25.1, 121.1)],
+            &[(20.1, 110.6), (18.2, 109.8), (18.5, 108.6), (19.9, 109.4)],
+            &[
+                (18.5, 121.0),
+                (14.0, 122.5),
+                (12.5, 124.0),
+                (14.5, 120.2),
+                (17.5, 120.4),
+            ],
+            &[(9.5, 126.2), (6.0, 125.5), (7.0, 122.0), (8.8, 123.5)],
+            &[
+                (7.0, 117.0),
+                (4.5, 118.5),
+                (1.0, 117.8),
+                (-3.5, 116.0),
+                (-3.0, 110.5),
+                (2.0, 109.2),
+                (5.5, 115.0),
+            ],
+            &[
+                (5.5, 95.5),
+                (1.0, 101.5),
+                (-5.8, 105.6),
+                (-5.5, 104.0),
+                (0.0, 99.0),
+                (5.0, 95.0),
+            ],
+            &[(-6.0, 106.0), (-7.2, 114.4), (-8.4, 114.2), (-7.5, 106.5)],
+            &[(1.5, 125.0), (-4.8, 122.5), (-5.0, 119.4), (0.8, 120.0)],
+            &[
+                (-1.0, 131.0),
+                (-5.5, 141.0),
+                (-9.5, 150.0),
+                (-10.0, 147.0),
+                (-8.0, 139.0),
+                (-4.0, 133.5),
+            ],
+            &[(58.0, 162.0), (51.0, 157.0), (52.0, 155.0), (58.0, 159.0)],
+            &[(54.0, 142.5), (46.0, 143.0), (46.0, 141.8), (53.0, 141.8)],
+            &[
+                (58.0, 196.0),
+                (58.0, 294.0),
+                (46.0, 294.0),
+                (43.0, 290.0),
+                (39.0, 285.0),
+                (35.0, 284.0),
+                (30.0, 279.0),
+                (25.0, 280.0),
+                (26.0, 278.0),
+                (30.0, 275.0),
+                (29.0, 265.0),
+                (22.0, 262.0),
+                (19.0, 264.0),
+                (21.0, 273.0),
+                (16.0, 268.0),
+                (16.0, 262.0),
+                (19.0, 255.0),
+                (24.0, 253.0),
+                (31.0, 246.0),
+                (23.0, 250.0),
+                (32.0, 243.0),
+                (34.0, 240.0),
+                (38.0, 237.0),
+                (42.0, 235.6),
+                (48.0, 235.5),
+                (54.0, 229.0),
+                (58.0, 221.0),
+                (58.0, 210.0),
+                (55.0, 198.0),
+            ],
+            &[(23.1, 277.5), (20.0, 285.5), (19.8, 282.5), (22.0, 275.5)],
+        ];
+        const COLS: usize = 104;
+        const ROWS: usize = 40;
+        let mut dots = Vec::with_capacity(1400);
+        for r in 0..ROWS {
+            let lat = 58.0 - (r as f64 / (ROWS - 1) as f64) * 70.0;
+            let ny = r as f32 / (ROWS - 1) as f32;
+            for c in 0..COLS {
+                let lon = 80.0 + (c as f64 / (COLS - 1) as f64) * 214.0;
+                if !POLYS.iter().any(|p| point_in_poly(lat, lon, p)) {
+                    continue;
+                }
+                let nx = c as f32 / (COLS - 1) as f32;
+                let tier = if ((102.0..=145.0).contains(&lon) && (0.0..=45.0).contains(&lat))
+                    || ((235.0..=246.0).contains(&lon) && (31.0..=48.0).contains(&lat))
+                {
+                    2
+                } else if ((246.0..=290.0).contains(&lon) && (25.0..=48.0).contains(&lat))
+                    || ((92.0..=130.0).contains(&lon) && (-8.0..=50.0).contains(&lat))
+                {
+                    1
+                } else {
+                    0
+                };
+                dots.push((nx, ny, tier));
+            }
+        }
+        dots
+    })
 }
 
 fn route_service_color(id: &str, idx: usize, severity: Severity) -> Hsla {
@@ -2003,7 +2216,8 @@ fn latency_pill(text: impl Into<SharedString>, accent: Hsla, mono: SharedString)
 }
 
 /// Luolei-inspired dark end-to-end network routing topology ("一张图看全貌").
-/// Dynamically scales to render all built-in AI services plus user-added custom domains.
+/// Dynamically scales to render all built-in AI services plus user-added custom domains,
+/// with a domestic/overseas border divider and optional bottom direct-physical lane.
 #[allow(clippy::too_many_arguments)]
 pub fn route_flow_topology_chart(
     report: &RouteTopologyReport,
@@ -2018,6 +2232,8 @@ pub fn route_flow_topology_chart(
     let on_select: Rc<dyn Fn(String, &mut Window, &mut App)> = Rc::new(on_select);
     let teal: Hsla = rgb(0x2DD4BF).into();
     let indigo: Hsla = rgb(0x8B9CFF).into();
+    let amber: Hsla = rgb(0xF5B454).into();
+    let sky: Hsla = rgb(0x38BDF8).into();
     let zone_fg: Hsla = rgb(0x7D8CA2).into();
     let dark_bg: Hsla = rgb(0x070B12).into();
     let dark_border: Hsla = rgb(0x1B2433).into();
@@ -2031,15 +2247,62 @@ pub fn route_flow_topology_chart(
         color: Hsla,
         active: bool,
         is_selected: bool,
+        center_px: f32,
         y_frac: f32,
         pill_txt: String,
     }
 
+    let local_ll = match (report.local_geo.lat, report.local_geo.lon) {
+        (Some(la), Some(lo)) => (la, lo),
+        _ => (39.90, 116.41),
+    };
+
+    // Detect if any service has direct physical cross-city hops for the bottom comparison lane
+    let direct_lane_info: Option<(String, String, String, String)> = {
+        let cand = selected
+            .and_then(|id| report.services.iter().find(|s| s.id == id))
+            .filter(|s| !extract_map_waypoints(&s.hops, local_ll, None).is_empty())
+            .or_else(|| {
+                report
+                    .services
+                    .iter()
+                    .find(|s| !extract_map_waypoints(&s.hops, local_ll, None).is_empty())
+            });
+        cand.map(|s| {
+            let wps = extract_map_waypoints(&s.hops, local_ll, None);
+            let cities: Vec<&str> = wps.iter().map(|(c, _, _, _)| c.as_str()).collect();
+            let city_chain = cities.join(" → ");
+            let ms_txt = s
+                .direct_ms
+                .or(s.total_ms)
+                .map(|v| format!("{v:.0} ms"))
+                .unwrap_or_else(|| "--".to_string());
+            let end_city = s
+                .edge_city
+                .as_deref()
+                .or(s.cdn_pop.as_deref())
+                .unwrap_or(&s.host);
+            (
+                s.id.clone(),
+                s.name.clone(),
+                format!("{city_chain}（实测 {} 跳）", s.hops.len()),
+                format!("{end_city} · 直连 {ms_txt}"),
+            )
+        })
+    };
+
     let n = targets.len().max(1);
-    let canvas_h = ((n as f32) * 86.0 + 44.0).max(292.0);
-    let top_pad = 38.0f32;
-    let usable_h = (canvas_h - top_pad - 14.0).max(120.0);
+    let proxy_area_h = ((n as f32) * 86.0 + 48.0).max(296.0);
+    let has_direct_lane = direct_lane_info.is_some();
+    let direct_lane_h = if has_direct_lane { 86.0f32 } else { 0.0f32 };
+    let canvas_h = proxy_area_h + direct_lane_h;
+    let top_pad = 40.0f32;
+    let usable_h = (proxy_area_h - top_pad - 14.0).max(120.0);
     let slot_h = usable_h / (n as f32);
+    let proxy_mid_px = top_pad + usable_h * 0.50;
+    let proxy_mid_frac = proxy_mid_px / canvas_h;
+    let proxy_area_frac = proxy_area_h / canvas_h;
+    let direct_mid_frac = (proxy_area_h + 50.0) / canvas_h;
 
     let mut slots: Vec<RightSlot> = Vec::with_capacity(n);
     for (idx, t) in targets.iter().enumerate() {
@@ -2049,7 +2312,7 @@ pub fn route_flow_topology_chart(
         let is_selected = selected == Some(t.id.as_str());
         let active = selected.is_none() || is_selected;
         let center_px = top_pad + slot_h * (idx as f32 + 0.5);
-        let y_frac = (center_px / canvas_h).clamp(0.14, 0.90);
+        let y_frac = (center_px / canvas_h).clamp(0.08, 0.92);
         let pill_txt = svc
             .as_ref()
             .and_then(|s| s.total_ms)
@@ -2063,6 +2326,7 @@ pub fn route_flow_topology_chart(
             color,
             active,
             is_selected,
+            center_px,
             y_frac,
             pill_txt,
         });
@@ -2081,16 +2345,22 @@ pub fn route_flow_topology_chart(
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
+            let proxy_bottom = if has_direct_lane {
+                oy + h * proxy_area_frac - 6.0
+            } else {
+                oy + h - 12.0
+            };
+
             // Subtle vertical dashed zone dividers
             let divider_col: Hsla = rgb(0x243044).into();
-            for frac in [0.245f32, 0.495, 0.725] {
+            for frac in [0.245f32, 0.725] {
                 let x = ox + w * frac;
-                let mut y = oy + 26.0;
-                while y < oy + h - 12.0 {
+                let mut y = oy + 28.0;
+                while y < proxy_bottom {
                     window.paint_quad(quad(
                         Bounds::new(point(px(x), px(y)), size(px(1.0), px(4.0))),
                         px(0.0),
-                        divider_col.opacity(0.65),
+                        divider_col.opacity(0.60),
                         px(0.0),
                         gpui_kit::transparent_black(),
                         gpui_kit::BorderStyle::Solid,
@@ -2099,7 +2369,22 @@ pub fn route_flow_topology_chart(
                 }
             }
 
-            let y_mid = oy + h * 0.54;
+            // Highlighted domestic | overseas border divider at x = 0.495
+            let bx = ox + w * 0.495;
+            let mut by = oy + 28.0;
+            while by < proxy_bottom {
+                window.paint_quad(quad(
+                    Bounds::new(point(px(bx), px(by)), size(px(1.5), px(5.0))),
+                    px(0.0),
+                    amber.opacity(0.55),
+                    px(0.0),
+                    gpui_kit::transparent_black(),
+                    gpui_kit::BorderStyle::Solid,
+                ));
+                by += 10.0;
+            }
+
+            let y_mid = oy + h * proxy_mid_frac;
 
             // Col 1 -> Col 2 (Local -> Proxy/Gateway)
             paint_cubic_flow(
@@ -2125,6 +2410,38 @@ pub fn route_flow_topology_chart(
                     (ox + w * 0.755, oy + h * y_frac),
                     col,
                     active,
+                );
+            }
+
+            // Bottom direct physical comparison lane separator + connecting flows
+            if has_direct_lane {
+                let sep_y = oy + h * proxy_area_frac;
+                let mut sx = ox + 14.0;
+                while sx < ox + w - 14.0 {
+                    window.paint_quad(quad(
+                        Bounds::new(point(px(sx), px(sep_y)), size(px(5.0), px(1.0))),
+                        px(0.0),
+                        sky.opacity(0.38),
+                        px(0.0),
+                        gpui_kit::transparent_black(),
+                        gpui_kit::BorderStyle::Solid,
+                    ));
+                    sx += 11.0;
+                }
+                let y_dir = oy + h * direct_mid_frac;
+                paint_cubic_flow(
+                    window,
+                    (ox + w * 0.218, y_dir),
+                    (ox + w * 0.280, y_dir),
+                    sky,
+                    true,
+                );
+                paint_cubic_flow(
+                    window,
+                    (ox + w * 0.695, y_dir),
+                    (ox + w * 0.752, y_dir),
+                    sky,
+                    true,
                 );
             }
         },
@@ -2215,6 +2532,7 @@ pub fn route_flow_topology_chart(
         (None, Some(cc)) => cc.clone(),
         _ => "海外出口落地".to_string(),
     };
+    let egress_cc = report.egress_geo.country.as_deref().unwrap_or("海外");
     let egress_sub = report
         .egress_geo
         .isp
@@ -2231,8 +2549,8 @@ pub fn route_flow_topology_chart(
         .map(|ms| format!("{ms:.1} ms"))
         .unwrap_or_else(|| "LAN".to_string());
 
-    let mid_card_top = (canvas_h * 0.54 - 36.0).max(40.0);
-    let mid_pill_top = (mid_card_top + 78.0).min(canvas_h - 26.0);
+    let mid_card_top = (proxy_mid_px - 36.0).max(40.0);
+    let mid_pill_top = (mid_card_top + 78.0).min(proxy_area_h - 26.0);
 
     let mut root = div()
         .relative()
@@ -2244,20 +2562,49 @@ pub fn route_flow_topology_chart(
         .border_color(dark_border)
         .overflow_hidden()
         .child(div().absolute().inset_0().child(flow_canvas))
-        // Zone headers
+        // Zone headers with domestic | overseas border badge
         .child(
-            h_flex()
+            div()
                 .absolute()
                 .top(px(10.0))
-                .left(px(14.0))
-                .right(px(14.0))
-                .justify_between()
+                .left(relative(0.015))
                 .text_size(px(11.0))
                 .text_color(zone_fg)
-                .child(div().w(relative(0.22)).child("本机真实入口"))
-                .child(div().w(relative(0.22)).child("网关 & 代理 / 中转入口"))
-                .child(div().w(relative(0.21)).child("海外统一落地"))
-                .child(div().w(relative(0.24)).child("目标服务（点击聚焦）")),
+                .child("本机真实入口"),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(10.0))
+                .left(relative(0.270))
+                .text_size(px(11.0))
+                .text_color(zone_fg)
+                .child("境内中转 / 网关"),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(7.0))
+                .left(relative(0.456))
+                .child(waypoint_pill("境内 ┆ 境外", amber, mono.clone())),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(10.0))
+                .left(relative(0.540))
+                .text_size(px(11.0))
+                .text_color(zone_fg)
+                .child(format!("海外落地 ({egress_cc})")),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(10.0))
+                .left(relative(0.750))
+                .text_size(px(11.0))
+                .text_color(zone_fg)
+                .child("目标服务（点击聚焦）"),
         )
         // Col 1: Local device
         .child(
@@ -2357,8 +2704,8 @@ pub fn route_flow_topology_chart(
             }
             None => "点击探测".to_string(),
         };
-        let card_top = (slot.y_frac * canvas_h - 34.0).clamp(32.0, canvas_h - 74.0);
-        let pill_top = (slot.y_frac * canvas_h - 9.0).clamp(34.0, canvas_h - 24.0);
+        let card_top = (slot.center_px - 34.0).clamp(36.0, proxy_area_h - 74.0);
+        let pill_top = (slot.center_px - 9.0).clamp(38.0, proxy_area_h - 24.0);
         let on_sel = Rc::clone(&on_select);
         let click_id = slot.id.clone();
 
@@ -2394,6 +2741,88 @@ pub fn route_flow_topology_chart(
                     .left(relative(0.690))
                     .top(px(pill_top))
                     .child(latency_pill(slot.pill_txt, slot.color, mono.clone())),
+            );
+    }
+
+    // Bottom direct physical comparison lane (bypasses proxy relay and overseas egress)
+    if let Some((dir_id, dir_name, dir_hops_txt, dir_end_txt)) = direct_lane_info {
+        let on_sel = Rc::clone(&on_select);
+        let lane_card = |title: String, detail: String| {
+            v_flex()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.5))
+                .gap(px(2.0))
+                .rounded(px(8.0))
+                .bg(rgb(0x0B1522))
+                .border_1()
+                .border_color(sky.opacity(0.45))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xE2F3FF))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(px(10.0))
+                        .text_color(sky)
+                        .child(detail),
+                )
+        };
+
+        root = root
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(0.015))
+                    .top(px(proxy_area_h + 6.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(sky)
+                    .child("物理直连对照通道（绕开代理，不经过中转与海外落地 · 点击右侧卡片聚焦逐跳明细）"),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(0.015))
+                    .top(px(proxy_area_h + 26.0))
+                    .w(relative(0.205))
+                    .child(lane_card(
+                        "本机物理网卡直出".to_string(),
+                        "绕开代理直连目标".to_string(),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(0.278))
+                    .top(px(proxy_area_h + 26.0))
+                    .w(relative(0.420))
+                    .child(lane_card("实测直连经过城市".to_string(), dir_hops_txt)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(0.750))
+                    .top(px(proxy_area_h + 26.0))
+                    .w(relative(0.235))
+                    .child(
+                        div()
+                            .id("route-direct-lane-target")
+                            .w_full()
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                on_sel(dir_id.clone(), window, cx);
+                            })
+                            .child(lane_card(format!("{dir_name} 真实机房"), dir_end_txt)),
+                    ),
             );
     }
 
@@ -2471,7 +2900,9 @@ fn waypoint_pill(text: impl Into<SharedString>, accent: Hsla, mono: SharedString
         .child(text.into())
 }
 
-/// Interactive zoomable & pannable Pacific-centered dot-matrix global routing map ("全球链路一览").
+/// Interactive zoomable & pannable dot-matrix global routing map ("全球链路一览").
+/// Defaults to high-density 3x Pacific-core framing (East Asia -> Americas) and auto-falls back
+/// to full 360-degree world view for European/other egress locations.
 /// Supports dual-path view: proxy underlay + encrypted tunnel/BGP dashed arcs, or focused service's
 /// direct physical multi-hop chain (e.g., Beijing -> Hong Kong -> Singapore -> GitHub).
 pub fn route_global_map_chart(
@@ -2493,13 +2924,15 @@ pub fn route_global_map_chart(
         (Some(la), Some(lo)) => (la, lo),
         _ => (31.23, 121.47),
     };
-    let local_world = project_pacific(local_latlon.0, local_latlon.1);
-
     let egress_latlon = match (report.egress_geo.lat, report.egress_geo.lon) {
         (Some(la), Some(lo)) => Some((la, lo)),
         _ => None,
     };
-    let egress_world = egress_latlon.map(|(la, lo)| project_pacific(la, lo));
+    let use_pacific_core =
+        viewport.pacific_core && egress_latlon.is_none_or(|(la, lo)| is_in_pacific_core(la, lo));
+
+    let local_world = project_map(local_latlon.0, local_latlon.1, use_pacific_core);
+    let egress_world = egress_latlon.map(|(la, lo)| project_map(la, lo, use_pacific_core));
 
     // Geographically distinct proxy entry / transit relay city (0.45 deg separates Guangzhou & HK cleanly)
     let proxy_entry_node: Option<((f32, f32), (f64, f64), String)> = report
@@ -2519,7 +2952,7 @@ pub fn route_global_map_chart(
                 Some(ms) => format!("中转 · {city} ({ms:.0}ms)"),
                 None => format!("中转 · {city}"),
             };
-            (project_pacific(ll.0, ll.1), ll, lbl)
+            (project_map(ll.0, ll.1, use_pacific_core), ll, lbl)
         });
 
     let underlay_anchor = proxy_entry_node
@@ -2551,7 +2984,7 @@ pub fn route_global_map_chart(
     let underlay_waypoints: Vec<MapWaypoint> = raw_underlay
         .into_iter()
         .map(|(city, la, lo, rtt)| MapWaypoint {
-            world_pt: project_pacific(la, lo),
+            world_pt: project_map(la, lo, use_pacific_core),
             label: match rtt {
                 Some(ms) => format!("{city} {ms:.0}ms"),
                 None => city,
@@ -2561,7 +2994,7 @@ pub fn route_global_map_chart(
     let direct_waypoints: Vec<MapWaypoint> = raw_direct
         .into_iter()
         .map(|(city, la, lo, rtt)| MapWaypoint {
-            world_pt: project_pacific(la, lo),
+            world_pt: project_map(la, lo, use_pacific_core),
             label: match rtt {
                 Some(ms) => format!("{city} {ms:.0}ms"),
                 None => city,
@@ -2576,13 +3009,14 @@ pub fn route_global_map_chart(
         active: bool,
         short_name: String,
         city_tag: String,
+        total_ms: Option<f64>,
         label: String,
     }
 
     let mut service_arcs: Vec<MapServiceArc> = Vec::new();
     for (idx, svc) in report.services.iter().enumerate() {
         if let (Some(la), Some(lo)) = (svc.edge_lat, svc.edge_lon) {
-            let world_pt = project_pacific(la, lo);
+            let world_pt = project_map(la, lo, use_pacific_core);
             let color = route_service_color(&svc.id, idx, svc.severity);
             let active = selected.is_none() || selected == Some(svc.id.as_str());
             let short_name = svc
@@ -2611,6 +3045,7 @@ pub fn route_global_map_chart(
                 active,
                 short_name,
                 city_tag,
+                total_ms: svc.total_ms,
                 label,
             });
         }
@@ -2647,21 +3082,24 @@ pub fn route_global_map_chart(
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
-            // 1) Faint ocean dot grid
+            // 1) Faint graticule grid lines (4 lat x 6 lon)
             let grid_col: Hsla = rgb(0x162233).into();
-            for row in 1..6 {
-                let y = oy + h * (row as f32 / 6.0);
-                let mut x = ox + 12.0;
-                while x < ox + w - 12.0 {
-                    window.paint_quad(quad(
-                        Bounds::new(point(px(x), px(y)), size(px(1.5), px(1.5))),
-                        px(0.75),
-                        grid_col.opacity(0.65),
-                        px(0.0),
-                        gpui_kit::transparent_black(),
-                        gpui_kit::BorderStyle::Solid,
-                    ));
-                    x += 22.0;
+            for row in 1..5 {
+                let y = oy + h * (row as f32 / 5.0);
+                let mut pb = PathBuilder::stroke(px(0.8));
+                pb.move_to(point(px(ox + 12.0), px(y)));
+                pb.line_to(point(px(ox + w - 12.0), px(y)));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, grid_col.opacity(0.45));
+                }
+            }
+            for col_i in 1..7 {
+                let x = ox + w * (col_i as f32 / 7.0);
+                let mut pb = PathBuilder::stroke(px(0.8));
+                pb.move_to(point(px(x), px(oy + 12.0)));
+                pb.line_to(point(px(x), px(oy + h - 12.0)));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, grid_col.opacity(0.32));
                 }
             }
 
@@ -2676,46 +3114,73 @@ pub fn route_global_map_chart(
                 (ox + pad_x + sx * mw, oy + pad_y + sy * mh)
             };
 
-            // 2) 64x26 Pacific-centered dot-matrix continents (scaled with viewport zoom)
-            let dot_base: Hsla = rgb(0x283C54).into();
-            let dot_mid: Hsla = rgb(0x33607A).into();
-            let dot_lit: Hsla = rgb(0x46A3AE).into();
-            let dot_r = (1.7 + (vp_zoom - 1.0) * 0.25).min(2.6);
+            // 2) Dot-matrix continents: high-density 104x40 Pacific-core or 64x26 full world
+            let dot_base: Hsla = rgb(0x233850).into();
+            let dot_mid: Hsla = rgb(0x316A82).into();
+            let dot_lit: Hsla = rgb(0x4CB9C0).into();
 
-            for (r, &mask) in WORLD_DOT_MATRIX.iter().enumerate() {
-                if mask == 0 {
-                    continue;
+            if use_pacific_core {
+                let dot_r = (1.55 + (vp_zoom - 1.0) * 0.22).min(2.5);
+                for &(nx, ny, tier) in pacific_core_dots() {
+                    let (px_x, py) = to_xy((nx, ny));
+                    if px_x < ox - 6.0 || px_x > ox + w + 6.0 || py < oy - 6.0 || py > oy + h + 6.0
+                    {
+                        continue;
+                    }
+                    let col = match tier {
+                        2 => dot_lit,
+                        1 => dot_mid,
+                        _ => dot_base,
+                    };
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(px_x - dot_r), px(py - dot_r)),
+                            size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                        ),
+                        px(dot_r),
+                        col,
+                        px(0.0),
+                        gpui_kit::transparent_black(),
+                        gpui_kit::BorderStyle::Solid,
+                    ));
                 }
-                let ny = r as f32 / 25.0;
-                for c in 0..64usize {
-                    if (mask & (1u64 << c)) != 0 {
-                        let nx = c as f32 / 63.0;
-                        let (px_x, py) = to_xy((nx, ny));
-                        if px_x < ox - 6.0
-                            || px_x > ox + w + 6.0
-                            || py < oy - 6.0
-                            || py > oy + h + 6.0
-                        {
-                            continue;
+            } else {
+                let dot_r = (1.7 + (vp_zoom - 1.0) * 0.25).min(2.6);
+                for (r, &mask) in WORLD_DOT_MATRIX.iter().enumerate() {
+                    if mask == 0 {
+                        continue;
+                    }
+                    let ny = r as f32 / 25.0;
+                    for c in 0..64usize {
+                        if (mask & (1u64 << c)) != 0 {
+                            let nx = c as f32 / 63.0;
+                            let (px_x, py) = to_xy((nx, ny));
+                            if px_x < ox - 6.0
+                                || px_x > ox + w + 6.0
+                                || py < oy - 6.0
+                                || py > oy + h + 6.0
+                            {
+                                continue;
+                            }
+                            let col = if (20..=28).contains(&c) && (6..=15).contains(&r) {
+                                dot_lit
+                            } else if (40..=52).contains(&c) && (5..=11).contains(&r) {
+                                dot_mid
+                            } else {
+                                dot_base
+                            };
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(px_x - dot_r), px(py - dot_r)),
+                                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                                ),
+                                px(dot_r),
+                                col,
+                                px(0.0),
+                                gpui_kit::transparent_black(),
+                                gpui_kit::BorderStyle::Solid,
+                            ));
                         }
-                        let col = if (20..=28).contains(&c) && (6..=15).contains(&r) {
-                            dot_lit
-                        } else if (40..=52).contains(&c) && (5..=11).contains(&r) {
-                            dot_mid
-                        } else {
-                            dot_base
-                        };
-                        window.paint_quad(quad(
-                            Bounds::new(
-                                point(px(px_x - dot_r), px(py - dot_r)),
-                                size(px(dot_r * 2.0), px(dot_r * 2.0)),
-                            ),
-                            px(dot_r),
-                            col,
-                            px(0.0),
-                            gpui_kit::transparent_black(),
-                            gpui_kit::BorderStyle::Solid,
-                        ));
                     }
                 }
             }
@@ -2837,7 +3302,7 @@ pub fn route_global_map_chart(
     let mut container = div()
         .relative()
         .w_full()
-        .h(px(316.0))
+        .h(px(340.0))
         .rounded(px(14.0))
         .bg(dark_bg)
         .border_1()
@@ -2849,7 +3314,7 @@ pub fn route_global_map_chart(
     let (lsx, lsy) = viewport.world_to_screen(local_world.0, local_world.1);
     if in_view(lsx, lsy) {
         let lx = (lsx - 0.14).clamp(0.02, 0.72);
-        let ly = (lsy - 0.11).clamp(0.03, 0.74);
+        let ly = (lsy - 0.10).clamp(0.03, 0.74);
         placed_labels.push((lx, ly));
         container = container.child(
             div()
@@ -2865,7 +3330,7 @@ pub fn route_global_map_chart(
         let (esx, esy) = viewport.world_to_screen(ew.0, ew.1);
         if in_view(esx, esy) {
             let ex = (esx + 0.015).clamp(0.02, 0.76);
-            let ey = (esy + 0.05).clamp(0.08, 0.74);
+            let ey = (esy + 0.045).clamp(0.08, 0.74);
             placed_labels.push((ex, ey));
             container = container.child(
                 div()
@@ -2878,15 +3343,16 @@ pub fn route_global_map_chart(
     }
 
     // Proxy entry / transit relay highlight badge
+    let entry_world_pt = proxy_entry_node.as_ref().map(|(pt, _, _)| *pt);
     if let Some((pt, _, lbl)) = proxy_entry_node {
         let (rsx, rsy) = viewport.world_to_screen(pt.0, pt.1);
         if in_view(rsx, rsy) {
             let mut rx = (rsx - 0.17).clamp(0.02, 0.72);
             let mut ry = (rsy + 0.03).clamp(0.06, 0.74);
             for &(px_old, py_old) in &placed_labels {
-                if (rx - px_old).abs() < 0.16 && (ry - py_old).abs() < 0.10 {
-                    ry = (py_old + 0.105).min(0.76);
-                    rx = (rx - 0.04).max(0.02);
+                if (rx - px_old).abs() < 0.16 && (ry - py_old).abs() < 0.095 {
+                    ry = (py_old + 0.10).min(0.76);
+                    rx = (rx - 0.03).max(0.02);
                 }
             }
             placed_labels.push((rx, ry));
@@ -2973,8 +3439,8 @@ pub fn route_global_map_chart(
         let lx = (dsx - 0.04).clamp(0.04, 0.78);
         let mut ly = (dsy - 0.08).clamp(0.04, 0.72);
         for &(px_old, py_old) in &placed_labels {
-            if (lx - px_old).abs() < 0.18 && (ly - py_old).abs() < 0.10 {
-                ly = (py_old + 0.105).min(0.74);
+            if (lx - px_old).abs() < 0.18 && (ly - py_old).abs() < 0.095 {
+                ly = (py_old + 0.10).min(0.74);
             }
         }
         placed_labels.push((lx, ly));
@@ -2987,13 +3453,89 @@ pub fn route_global_map_chart(
         ));
     }
 
+    // Mid-arc latency pills (net.zuoluo.tv style) with strict collision avoidance
+    let hub_world = egress_world.unwrap_or(local_world);
+    let hub_scr = viewport.world_to_screen(hub_world.0, hub_world.1);
+    let mut mid_pills: Vec<(f32, f32, String, Hsla)> = Vec::new();
+    let mut queue_mid_pill = |a: (f32, f32), b: (f32, f32), lift_y: f32, txt: String, col: Hsla| {
+        let dist = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        if dist < 0.14 {
+            return;
+        }
+        let mx = ((a.0 + b.0) * 0.5 - 0.045).clamp(0.04, 0.80);
+        let my = ((a.1 + b.1) * 0.5 - lift_y).clamp(0.05, 0.75);
+        if !in_view(mx, my) {
+            return;
+        }
+        let collides = placed_labels
+            .iter()
+            .any(|&(ox, oy)| (mx - ox).abs() < 0.135 && (my - oy).abs() < 0.075);
+        if !collides {
+            placed_labels.push((mx, my));
+            mid_pills.push((mx, my, txt, col));
+        }
+    };
+
+    if !direct_primary {
+        if let Some(ep) = entry_world_pt {
+            let es = viewport.world_to_screen(ep.0, ep.1);
+            if let Some(rtt) = report.proxy_entry_rtt_ms {
+                queue_mid_pill((lsx, lsy), es, 0.035, format!("入口 {rtt:.0}ms"), amber);
+            }
+            if egress_world.is_some() {
+                queue_mid_pill(es, hub_scr, 0.04, "加密专线".to_string(), amber);
+            }
+        }
+        let mut mid_placed = 0usize;
+        for (ix, arc) in service_arcs.iter().enumerate() {
+            if !arc.active || mid_placed >= 3 {
+                continue;
+            }
+            let Some(ms) = arc.total_ms else {
+                continue;
+            };
+            let dst_scr = viewport.world_to_screen(arc.world_pt.0, arc.world_pt.1);
+            let lift_norm = (0.06 + (ix as f32) * 0.025).min(0.14);
+            queue_mid_pill(
+                hub_scr,
+                dst_scr,
+                lift_norm,
+                format!("{} · {ms:.0}ms", arc.short_name),
+                arc.color,
+            );
+            mid_placed += 1;
+        }
+    } else if let Some(last_wp) = direct_waypoints.last() {
+        let dst_scr = viewport.world_to_screen(last_wp.world_pt.0, last_wp.world_pt.1);
+        let dir_txt = focused_svc
+            .and_then(|s| s.direct_ms)
+            .map(|ms| format!("物理直连 · {ms:.0}ms"))
+            .unwrap_or_else(|| "物理直连".to_string());
+        queue_mid_pill((lsx, lsy), dst_scr, 0.055, dir_txt, sky);
+    }
+
+    for (mx, my, txt, col) in mid_pills {
+        container = container.child(
+            div()
+                .absolute()
+                .left(relative(mx))
+                .top(relative(my))
+                .child(waypoint_pill(txt, col, mono.clone())),
+        );
+    }
+
     // Bottom floating summary + legend
     let mut svc_strip = h_flex().items_center().gap(px(6.0)).flex_wrap();
     for arc in service_arcs {
         svc_strip = svc_strip.child(latency_pill(arc.label, arc.color, mono.clone()));
     }
+    let mode_name = if use_pacific_core {
+        "太平洋核心视角"
+    } else {
+        "全球 360° 视角"
+    };
     let map_caption = format!(
-        "太平洋视角 · 缩放 {:.1}× · 共 {} 段路径（实线：实测跃点 · 虚线：加密隧道/BGP估算）",
+        "{mode_name} · 缩放 {:.1}× · 共 {} 段路径（实线：实测跃点 · 虚线：加密专线/BGP参考）",
         vp_zoom,
         chain_segments.max(1)
     );

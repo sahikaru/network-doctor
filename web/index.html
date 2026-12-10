@@ -29,7 +29,9 @@
   .card h3 { font-size: 14px; color: var(--muted); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
   .score { font-size: 46px; font-weight: 800; line-height: 1; }
   .good { color: var(--good); } .warn { color: var(--warn); } .crit { color: var(--crit); } .info { color: var(--info); }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+  .badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; white-space: nowrap; line-height: 1.35; }
+  .tag-stack { display: flex; flex-wrap: wrap; gap: 5px 6px; align-items: center; }
+  .nowrap { white-space: nowrap; }
   .badge.Good { background: rgba(34,197,94,.16); color: var(--good); }
   .badge.Warning { background: rgba(245,158,11,.16); color: var(--warn); }
   .badge.Critical { background: rgba(239,68,68,.16); color: var(--crit); }
@@ -71,6 +73,32 @@
   .bgp-node.egress { border-color: rgba(45,212,191,.65); background: #0C1D1D; }
   .bgp-node.target { border-color: rgba(245,180,84,.65); }
   .bgp-arrow { color: #8B9CFF; font-weight: 700; font-size: 14px; }
+  /* High-precision hero map & topology animations (inspired by net.zuoluo.tv) */
+  .hero-canvas { background: #070B12; border: 1px solid #1B2433; border-radius: 16px; overflow: hidden; box-shadow: 0 12px 32px -16px rgba(0,0,0,.65); }
+  .hero-canvas .map-viewport { height: 390px; }
+  .hero-svg .wm-grid { stroke: #131D2A; stroke-width: 1; stroke-dasharray: 1 5; }
+  .hero-svg .wm-dot { fill: none; stroke: #253850; stroke-linecap: round; }
+  .hero-svg .wm-dot.mid { stroke: #315D78; }
+  .hero-svg .wm-dot.lit { stroke: #46A3AE; }
+  .hero-svg .he { fill: none; stroke-width: 1.65; opacity: .42; stroke-linecap: round; }
+  .hero-svg .he.dash { stroke-dasharray: 5 5; opacity: .52; }
+  .hero-svg .he-flow { fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-dasharray: 2 22; opacity: .92; animation: nd-dash 1.15s linear infinite; }
+  .hero-svg .pk { filter: drop-shadow(0 0 4px currentColor); }
+  .hero-svg .wm-node { filter: drop-shadow(0 0 6px currentColor); }
+  .hero-svg .wm-ring { fill: none; stroke-width: 1.25; opacity: .58; transform-box: fill-box; transform-origin: center; animation: nd-ring 2.8s ease-out infinite; }
+  .hero-svg .hub-ring { fill: none; stroke: #2DD4BF; stroke-width: 1.4; opacity: .55; transform-box: fill-box; transform-origin: center; animation: nd-ring 2.8s ease-out infinite; }
+  .hero-svg .zone-line { stroke: #2A3648; stroke-dasharray: 2 6; stroke-width: 1.4; fill: none; }
+  .hero-svg .zone-line.faint { stroke: #1E2837; }
+  .hero-svg .zone-lbl { fill: #6F7F95; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; }
+  .hero-svg .col-cap { fill: #7D8CA2; font-size: 11.5px; letter-spacing: .04em; }
+  .hero-svg .el-bg { fill: #070B12; fill-opacity: .94; stroke-width: 1; }
+  .hero-svg .el-t { font-size: 10.8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }
+  .hero-svg .city-lbl { fill: #E6EEFB; font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: #070B12; stroke-width: 3.5px; stroke-linejoin: round; }
+  .hero-svg .city-sub { fill: #8EA1BD; font-size: 9.8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; paint-order: stroke; stroke: #070B12; stroke-width: 3px; stroke-linejoin: round; }
+  .no-motion .he-flow, .no-motion .wm-ring, .no-motion .hub-ring { animation: none !important; opacity: 0 !important; }
+  .no-motion .pk { display: none !important; }
+  @keyframes nd-dash { to { stroke-dashoffset: -24; } }
+  @keyframes nd-ring { 0% { opacity: .62; transform: scale(1); } 100% { opacity: 0; transform: scale(2.1); } }
 </style>
 </head>
 <body>
@@ -159,41 +187,45 @@
       <div id="route-focus-bar" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
       <div id="route-kpi" class="grid g3" style="margin-bottom:14px;"></div>
 
-      <div style="background:#070B12;border:1px solid #1B2433;border-radius:14px;padding:12px;margin-bottom:14px;">
-        <div class="muted" style="margin-bottom:6px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-          <span>一张图看全貌 · 端到端流量走向（点击右侧任意服务卡片可聚焦其逐跳路径与 BGP 骨干估算）</span>
-          <span id="route-flow-hint" class="mono"></span>
-        </div>
-        <svg id="route-flow-svg" viewBox="0 0 920 260" style="width:100%;height:260px;display:block;"></svg>
-      </div>
-
-      <div class="map-stage" style="margin-bottom:14px;">
+      <div class="map-stage hero-canvas" id="route-world-stage" style="margin-bottom:14px;">
         <div class="map-toolbar">
           <div>
-            <strong style="font-size:13.5px;color:var(--fg);">全球链路一览 · 可缩放地理路径</strong>
-            <span class="muted" id="route-map-subtitle" style="margin-left:8px;">滚轮缩放 · 拖拽平移 · 自动适配任意落地国家/地区</span>
+            <strong style="font-size:14px;color:var(--fg);">全球链路一览</strong>
+            <span class="muted" id="route-map-subtitle" style="margin-left:8px;">跨太平洋核心视野 · 滚轮缩放 · 拖拽平移 · 自动适配任意落地国家/地区</span>
           </div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
-            <button class="btn sm" id="map-preset-world" onclick="setMapPreset('world')">全球</button>
+            <button class="btn sm active-pill" id="map-preset-pacific_core" onclick="setMapPreset('pacific_core')">太平洋核心</button>
             <button class="btn sm" id="map-preset-egress" onclick="setMapPreset('egress')">聚焦落地区</button>
             <button class="btn sm" id="map-preset-local_egress" onclick="setMapPreset('local_egress')">本机→落地</button>
-            <button class="btn sm" id="map-preset-pacific" onclick="setMapPreset('pacific')">跨太平洋</button>
+            <button class="btn sm" id="map-preset-world" onclick="setMapPreset('world')">全球视野</button>
             <button class="btn sm" onclick="zoomMap(1/1.35)" title="缩小">−</button>
-            <button class="btn sm mono" id="map-zoom-label" onclick="setMapPreset('world')" title="点击重置缩放">1.0×</button>
+            <button class="btn sm mono" id="map-zoom-label" onclick="setMapPreset('pacific_core')" title="点击重置缩放">1.0×</button>
             <button class="btn sm" onclick="zoomMap(1.35)" title="放大">+</button>
+            <button class="btn sm active-pill" id="route-motion-btn" onclick="toggleRouteMotion()" title="切换流动光点动效">✦ 动效</button>
           </div>
         </div>
-        <svg id="route-map-svg" class="map-viewport" viewBox="0 0 960 360"></svg>
+        <svg id="route-map-svg" class="map-viewport hero-svg" viewBox="0 0 1000 400"></svg>
         <div class="map-legend">
           <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
             <span><i class="legend-dot" style="background:#F472B6;"></i>本机位置</span>
-            <span><i class="legend-dot" style="background:#38BDF8;"></i>实测中继城市</span>
             <span><i class="legend-dot" style="background:#F5B454;"></i>代理中转入口</span>
-            <span><i class="legend-dot" style="background:#2DD4BF;"></i>海外落地节点</span>
-            <span><i class="legend-dash"></i>加密隧道 / 公开 BGP 估算（非实测逐跳）</span>
+            <span><i class="legend-dot" style="background:#2DD4BF;"></i>海外统一落地</span>
+            <span><i class="legend-dot" style="background:#38BDF8;"></i>物理直连实测中继</span>
+            <span><i class="legend-dash"></i>加密专线 / 公开 BGP 估算（非实测逐跳）</span>
           </div>
-          <span id="route-map-caption" class="mono">太平洋视角</span>
+          <span id="route-map-caption" class="mono">太平洋核心视野</span>
         </div>
+      </div>
+
+      <div class="hero-canvas" id="route-flow-stage" style="padding:12px 14px 10px;margin-bottom:14px;">
+        <div style="margin-bottom:8px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center;">
+          <div>
+            <strong style="font-size:14px;color:var(--fg);">一张图看全貌</strong>
+            <span class="muted" style="margin-left:8px;">小光点代表流量方向；左侧境内、右侧境外，点击服务卡片聚焦逐跳明细</span>
+          </div>
+          <span id="route-flow-hint" class="muted mono" style="font-size:11.5px;"></span>
+        </div>
+        <svg id="route-flow-svg" class="hero-svg" viewBox="0 0 1040 340" style="width:100%;height:340px;display:block;"></svg>
       </div>
 
       <div id="route-svc-table"></div>
@@ -366,7 +398,12 @@ let lastState = null;
 let routeFocusId = null;
 let routeHopView = "auto"; // "auto" | "proxy" | "direct"
 let routeCollapseCity = false;
-const mapView = { zoom: 1.0, cx: 0.5, cy: 0.5, preset: "world", dragging: false, startX: 0, startY: 0, startCx: 0.5, startCy: 0.5 };
+let routeMotionOn = true;
+const mapView = {
+  mode: "pacific_core", // "pacific_core" (80E..294E, 58N..-12S) | "world" (full 360)
+  zoom: 1.0, cx: 0.5, cy: 0.5, preset: "pacific_core",
+  dragging: false, startX: 0, startY: 0, startCx: 0.5, startCy: 0.5,
+};
 
 const WORLD_DOT_MATRIX = [
   0x3C07FF001FFFFF00n, 0x041FFF80FFFFFF80n, 0x003FFC007FFFFFC4n, 0x00FFF0000FFFFFF4n,
@@ -378,14 +415,118 @@ const WORLD_DOT_MATRIX = [
   0x00C0000000000000n, 0x0000000000000000n,
 ];
 
-function projectPacific(lat, lon) {
-  const cla = Math.max(-60, Math.min(75, lat));
+// Clean simplified public geographic landmass polygons for high-density 112x44 Pacific-core dot matrix
+// Covers East Asia, SE Asia, Pacific Ocean, and North America West + East Coast (80E .. 66W, 58N .. -12S)
+const PACIFIC_POLYS = [
+  [[58,80],[58,140],[54,142],[51,141],[43,135],[40,130],[38,129],[35,129],[35,126],[39,124],[40,121],[38,118],[37,122],[35,120],[31,122],[28,121],[24,118],[22,114],[21,109],[20,106],[16,108],[12,109],[10,105],[13,101],[8,100],[2,103],[1,104],[6,100],[16,97],[17,95],[22,91],[21,87],[16,81],[12,80],[20,80]],
+  [[45,142],[43,145],[41,141],[42,140],[44,141]],
+  [[41,141],[38,141],[35,140],[34,136],[34,131],[35,132],[37,137],[40,140]],
+  [[33.5,130],[31.5,131],[31.5,130],[33,129.5]],
+  [[25.3,121.7],[21.9,120.8],[22.7,120.1],[25.1,121.1]],
+  [[20.1,110.6],[18.2,109.8],[18.5,108.6],[19.9,109.4]],
+  [[18.5,121.0],[14.0,122.5],[12.5,124.0],[14.5,120.2],[17.5,120.4]],
+  [[9.5,126.2],[6.0,125.5],[7.0,122.0],[8.8,123.5]],
+  [[7.0,117.0],[4.5,118.5],[1.0,117.8],[-3.5,116.0],[-3.0,110.5],[2.0,109.2],[5.5,115.0]],
+  [[5.5,95.5],[1.0,101.5],[-5.8,105.6],[-5.5,104.0],[0.0,99.0],[5.0,95.0]],
+  [[-6.0,106.0],[-7.2,114.4],[-8.4,114.2],[-7.5,106.5]],
+  [[1.5,125.0],[-4.8,122.5],[-5.0,119.4],[0.8,120.0]],
+  [[-1.0,131.0],[-5.5,141.0],[-9.5,150.0],[-10.0,147.0],[-8.0,139.0],[-4.0,133.5]],
+  [[58,162],[51,157],[52,155],[58,159]],
+  [[54,142.5],[46,143.0],[46,141.8],[53,141.8]],
+  [[58,196],[58,294],[50,294],[46,294],[45,293],[43,290],[41,289],[39,285],[35,284],[30,279],[25,280],[26,278],[30,275],[29,270],[29,265],[26,263],[22,262],[19,264],[21,270],[21,273],[18,272],[16,268],[15,267],[16,262],[19,255],[24,253],[31,246],[23,250],[24,249],[32,243],[34,240],[38,237],[42,235.6],[48,235.5],[54,229],[58,221],[58,210],[55,198]],
+  [[23.1,277.5],[20.0,285.5],[19.8,282.5],[22.0,275.5]],
+];
+
+function pointInPoly(y, x, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const yi = poly[i][0], xi = poly[i][1], yj = poly[j][0], xj = poly[j][1];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+const DOT_PATH_CACHE = { pacific_core: null, world: null };
+function getDotPaths(mode, W, H, PAD_X, PAD_Y) {
+  if (DOT_PATH_CACHE[mode]) return DOT_PATH_CACHE[mode];
+  const MW = W - PAD_X * 2, MH = H - PAD_Y * 2;
+  let dBase = "", dMid = "", dLit = "";
+  if (mode === "pacific_core") {
+    const COLS = 112, ROWS = 42;
+    for (let r = 0; r < ROWS; r++) {
+      const lat = 58.0 - (r / (ROWS - 1)) * 70.0;
+      const py = (PAD_Y + (r / (ROWS - 1)) * MH).toFixed(1);
+      for (let c = 0; c < COLS; c++) {
+        const lon = 80.0 + (c / (COLS - 1)) * 214.0;
+        let hit = false;
+        for (let k = 0; k < PACIFIC_POLYS.length; k++) {
+          if (pointInPoly(lat, lon, PACIFIC_POLYS[k])) { hit = true; break; }
+        }
+        if (!hit) continue;
+        const px = (PAD_X + (c / (COLS - 1)) * MW).toFixed(1);
+        const seg = `M${px} ${py}h0`;
+        // Highlight key East Asia coast & US West/East hubs cleanly
+        if ((lon >= 102 && lon <= 145 && lat >= 0 && lat <= 45) || (lon >= 235 && lon <= 246 && lat >= 31 && lat <= 48)) {
+          dLit += seg;
+        } else if ((lon >= 246 && lon <= 290 && lat >= 25 && lat <= 48) || (lon >= 92 && lon <= 130 && lat >= -8 && lat <= 50)) {
+          dMid += seg;
+        } else {
+          dBase += seg;
+        }
+      }
+    }
+  } else {
+    for (let r = 0; r < WORLD_DOT_MATRIX.length; r++) {
+      const mask = WORLD_DOT_MATRIX[r];
+      if (mask === 0n) continue;
+      const py = (PAD_Y + (r / 25) * MH).toFixed(1);
+      for (let c = 0; c < 64; c++) {
+        if ((mask & (1n << BigInt(c))) === 0n) continue;
+        const px = (PAD_X + (c / 63) * MW).toFixed(1);
+        const seg = `M${px} ${py}h0`;
+        if (c >= 20 && c <= 28 && r >= 6 && r <= 15) dLit += seg;
+        else if (c >= 40 && c <= 52 && r >= 5 && r <= 11) dMid += seg;
+        else dBase += seg;
+      }
+    }
+  }
+  DOT_PATH_CACHE[mode] = { dBase, dMid, dLit };
+  return DOT_PATH_CACHE[mode];
+}
+
+function projectPacific(lat, lon, mode = mapView.mode) {
   let wl = lon % 360;
-  if (wl < -15) wl += 360;
-  else if (wl >= 345) wl -= 360;
+  if (wl < 0) wl += 360;
+  if (mode === "pacific_core") {
+    const cla = Math.max(-12, Math.min(58, lat));
+    const nx = Math.max(0.02, Math.min(0.98, (wl - 80.0) / 214.0));
+    const ny = Math.max(0.04, Math.min(0.96, (58.0 - cla) / 70.0));
+    return [nx, ny];
+  }
+  const cla = Math.max(-60, Math.min(75, lat));
+  if (wl >= 345) wl -= 360;
   const nx = Math.max(0.03, Math.min(0.97, (wl + 15) / 360));
   const ny = Math.max(0.06, Math.min(0.94, (68 - cla) / 122));
   return [nx, ny];
+}
+
+function isInPacificCore(lat, lon) {
+  let wl = lon % 360;
+  if (wl < 0) wl += 360;
+  return wl >= 78 && wl <= 296 && lat >= -14 && lat <= 60;
+}
+
+function toggleRouteMotion() {
+  routeMotionOn = !routeMotionOn;
+  ["route-world-stage", "route-flow-stage"].forEach((id) => {
+    const el = $(id);
+    if (el) el.classList.toggle("no-motion", !routeMotionOn);
+  });
+  const btn = $("route-motion-btn");
+  if (btn) {
+    btn.classList.toggle("active-pill", routeMotionOn);
+    btn.textContent = routeMotionOn ? "✦ 动效" : "✧ 静态";
+  }
 }
 
 function haversineKm(la1, lo1, la2, lo2) {
@@ -445,25 +586,31 @@ function setMapPreset(preset) {
   const rt = lastState?.route_topology || {};
   const lg = rt.local_geo || {};
   const eg = rt.egress_geo || {};
-  const localNorm = projectPacific(typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41);
-  const egressNorm = (typeof eg.lat === "number" && typeof eg.lon === "number")
-    ? projectPacific(eg.lat, eg.lon) : localNorm;
+  const egLat = typeof eg.lat === "number" ? eg.lat : null;
+  const egLon = typeof eg.lon === "number" ? eg.lon : null;
 
-  if (preset === "egress") {
-    mapView.zoom = 2.6;
+  if (preset === "world") {
+    mapView.mode = "world";
+    mapView.zoom = 1.0; mapView.cx = 0.5; mapView.cy = 0.5;
+  } else if (preset === "pacific_core") {
+    mapView.mode = (egLat !== null && !isInPacificCore(egLat, egLon)) ? "world" : "pacific_core";
+    mapView.zoom = 1.0; mapView.cx = 0.5; mapView.cy = 0.5;
+  } else if (preset === "egress") {
+    mapView.mode = (egLat !== null && !isInPacificCore(egLat, egLon)) ? "world" : "pacific_core";
+    const egressNorm = egLat !== null ? projectPacific(egLat, egLon, mapView.mode) : [0.22, 0.45];
+    mapView.zoom = 2.4;
     mapView.cx = egressNorm[0];
     mapView.cy = egressNorm[1];
   } else if (preset === "local_egress") {
+    mapView.mode = (egLat !== null && !isInPacificCore(egLat, egLon)) ? "world" : "pacific_core";
+    const localNorm = projectPacific(typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41, mapView.mode);
+    const egressNorm = egLat !== null ? projectPacific(egLat, egLon, mapView.mode) : localNorm;
     const dx = Math.abs(localNorm[0] - egressNorm[0]);
     const dy = Math.abs(localNorm[1] - egressNorm[1]);
-    const span = Math.max(dx * 1.65, dy * 1.9, 0.22);
-    mapView.zoom = Math.max(1.2, Math.min(3.4, 0.9 / span));
+    const span = Math.max(dx * 1.65, dy * 1.9, 0.25);
+    mapView.zoom = Math.max(1.15, Math.min(3.2, 0.9 / span));
     mapView.cx = (localNorm[0] + egressNorm[0]) / 2;
     mapView.cy = (localNorm[1] + egressNorm[1]) / 2;
-  } else if (preset === "pacific") {
-    mapView.zoom = 1.45; mapView.cx = 0.53; mapView.cy = 0.34;
-  } else {
-    mapView.zoom = 1.0; mapView.cx = 0.5; mapView.cy = 0.5;
   }
   clampMapView();
   if (lastState) renderRouteMap(lastState);
@@ -556,7 +703,15 @@ function renderRouteMap(st) {
   const pe = rt.proxy_entry_geo || null;
   const eg = rt.egress_geo || {};
   const svcs = rt.services || [];
-  const W = 960, H = 360, PAD_X = 20, PAD_Y = 20;
+
+  // Automatically fallback to full world mode if egress node sits outside Pacific-core (e.g. Europe/Africa)
+  const egLat = typeof eg.lat === "number" ? eg.lat : null;
+  const egLon = typeof eg.lon === "number" ? eg.lon : null;
+  if (mapView.preset !== "world" && egLat !== null && !isInPacificCore(egLat, egLon)) {
+    mapView.mode = "world";
+  }
+
+  const W = 1000, H = 400, PAD_X = 16, PAD_Y = 16;
   const MW = W - PAD_X * 2, MH = H - PAD_Y * 2;
   const toXY = ([nx, ny]) => [PAD_X + nx * MW, PAD_Y + ny * MH];
 
@@ -572,21 +727,21 @@ function renderRouteMap(st) {
     const egTag = eg.city || eg.country || "落地";
     egBtn.textContent = `聚焦落地区 (${egTag})`;
   }
-  ["world", "egress", "local_egress", "pacific"].forEach((p) => {
+  ["pacific_core", "egress", "local_egress", "world"].forEach((p) => {
     const b = $("map-preset-" + p);
     if (b) b.classList.toggle("active-pill", mapView.preset === p);
   });
 
   const inv = 1 / Math.sqrt(mapView.zoom);
   const localLL = [typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41];
-  const localPt = toXY(projectPacific(localLL[0], localLL[1]));
-  const egressLL = (typeof eg.lat === "number" && typeof eg.lon === "number") ? [eg.lat, eg.lon] : null;
-  const egressPt = egressLL ? toXY(projectPacific(egressLL[0], egressLL[1])) : null;
+  const localPt = toXY(projectPacific(localLL[0], localLL[1], mapView.mode));
+  const egressLL = (egLat !== null && egLon !== null) ? [egLat, egLon] : null;
+  const egressPt = egressLL ? toXY(projectPacific(egressLL[0], egressLL[1], mapView.mode)) : null;
   const entryLL = (pe && typeof pe.lat === "number" && typeof pe.lon === "number"
     && geoDistinct([pe.lat, pe.lon], localLL, 0.45)
     && (!egressLL || geoDistinct([pe.lat, pe.lon], egressLL, 0.45)))
     ? [pe.lat, pe.lon] : null;
-  const entryPt = entryLL ? toXY(projectPacific(entryLL[0], entryLL[1])) : null;
+  const entryPt = entryLL ? toXY(projectPacific(entryLL[0], entryLL[1], mapView.mode)) : null;
 
   const focusedSvc = routeFocusId ? svcs.find((s) => s.id === routeFocusId) : null;
   const svcColors = { antigravity: "#F5B454", claude: "#F472B6", codex: "#60A5FA" };
@@ -594,76 +749,94 @@ function renderRouteMap(st) {
   const svcColor = (s, idx) => s.severity === "Critical" ? "#F37868" : (svcColors[s.id] || palette[idx % palette.length]);
 
   const parts = [];
-  // Ocean horizontal dotted grid
-  for (let r = 1; r < 6; r++) {
-    const y = (H * r / 6).toFixed(1);
-    parts.push(`<line x1="12" y1="${y}" x2="${W-12}" y2="${y}" stroke="#162233" stroke-width="${(1*inv).toFixed(2)}" stroke-dasharray="2 16"/>`);
+  // 1) Crisp graticule grid (net.zuoluo.tv style)
+  for (let r = 1; r <= 4; r++) {
+    const y = (H * r / 5).toFixed(1);
+    parts.push(`<line x1="0" y1="${y}" x2="${W}" y2="${y}" class="wm-grid" style="stroke-width:${(1*inv).toFixed(2)}"/>`);
   }
-  // 64x26 dot-matrix continents
-  const dotR = (1.8 * inv).toFixed(2);
-  for (let r = 0; r < WORLD_DOT_MATRIX.length; r++) {
-    const mask = WORLD_DOT_MATRIX[r];
-    if (mask === 0n) continue;
-    const py = (PAD_Y + (r / 25) * MH).toFixed(1);
-    for (let c = 0; c < 64; c++) {
-      if ((mask & (1n << BigInt(c))) !== 0n) {
-        const px = (PAD_X + (c / 63) * MW).toFixed(1);
-        const col = (c >= 20 && c <= 28 && r >= 6 && r <= 15) ? "#46A3AE"
-          : (c >= 40 && c <= 52 && r >= 5 && r <= 11) ? "#33607A" : "#283C54";
-        parts.push(`<circle cx="${px}" cy="${py}" r="${dotR}" fill="${col}"/>`);
-      }
-    }
+  for (let c = 1; c <= 6; c++) {
+    const x = (W * c / 7).toFixed(1);
+    parts.push(`<line x1="${x}" y1="0" x2="${x}" y2="${H}" class="wm-grid" style="stroke-width:${(1*inv).toFixed(2)}"/>`);
   }
 
-  const drawArc = (p0, p2, color, opts = {}) => {
-    const lift = opts.lift ?? 18;
-    const dist = Math.hypot(p2[0] - p0[0], p2[1] - p0[1]);
-    if (dist < 2.5) return;
-    const mx = (p0[0] + p2[0]) / 2;
-    const my = (p0[1] + p2[1]) / 2 - Math.min(72, dist * 0.22 + lift * inv);
-    const d = `M ${p0[0].toFixed(1)} ${p0[1].toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
-    const op = opts.opacity ?? 0.9;
-    const dash = opts.dashed ? ` stroke-dasharray="${(5*inv).toFixed(1)} ${(4*inv).toFixed(1)}"` : "";
-    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${((opts.glowW||5)*inv).toFixed(2)}" opacity="${(op*0.24).toFixed(2)}"${dash}/>`);
-    parts.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="${((opts.w||2)*inv).toFixed(2)}" opacity="${op.toFixed(2)}"${dash}/>`);
-    if (opts.beads !== false && op >= 0.7) {
-      for (const t of [0.32, 0.68]) {
-        const u = 1 - t;
-        const bx = u*u*p0[0] + 2*u*t*mx + t*t*p2[0];
-        const by = u*u*p0[1] + 2*u*t*my + t*t*p2[1];
-        parts.push(`<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${(2.1*inv).toFixed(2)}" fill="${color}"/>`);
-      }
-    }
-  };
+  // 2) High-precision 3-layer continent dot-matrix (<path d="M...h0"> -> 3 SVG elements total!)
+  const dots = getDotPaths(mapView.mode, W, H, PAD_X, PAD_Y);
+  const dotW = ((mapView.mode === "pacific_core" ? 3.9 : 3.5) * inv).toFixed(2);
+  if (dots.dBase) parts.push(`<path d="${dots.dBase}" class="wm-dot" style="stroke-width:${dotW}"/>`);
+  if (dots.dMid) parts.push(`<path d="${dots.dMid}" class="wm-dot mid" style="stroke-width:${dotW}"/>`);
+  if (dots.dLit) parts.push(`<path d="${dots.dLit}" class="wm-dot lit" style="stroke-width:${dotW}"/>`);
 
-  const drawNode = (pt, color, major = false) => {
-    const rOut = (major ? 9 : 6.2) * inv;
-    const rIn = (major ? 3.8 : 2.8) * inv;
-    parts.push(`<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${rOut.toFixed(2)}" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-opacity="0.55" stroke-width="${(1.1*inv).toFixed(2)}"/>`);
-    parts.push(`<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${rIn.toFixed(2)}" fill="${color}"/>`);
-  };
-
-  const placedLabels = [];
-  const drawPill = (pt, text, color, dx = 8, dy = -12, small = false) => {
-    const fs = (small ? 9.5 : 10.8) * inv;
-    const padX = (small ? 5 : 6.5) * inv;
-    const ph = (small ? 15 : 18) * inv;
-    const pw = Math.max(36 * inv, text.length * fs * 0.68 + padX * 2);
-    let lx = pt[0] + dx * inv;
-    let ly = pt[1] + dy * inv;
-    // Collision avoidance in map units
-    for (let tries = 0; tries < 5; tries++) {
-      const hit = placedLabels.find((b) => !(lx + pw < b[0] || lx > b[0] + b[2] || ly + ph < b[1] || ly > b[1] + b[3]));
+  let arcSeq = 0;
+  const placedPills = [];
+  const drawMidPill = (mx, my, text, color) => {
+    if (!text) return;
+    const fs = 10.4 * inv;
+    const padX = 7 * inv;
+    const ph = 18 * inv;
+    const pw = Math.max(44 * inv, text.length * fs * 0.64 + padX * 2);
+    let lx = mx - pw / 2;
+    let ly = my - ph / 2;
+    for (let t = 0; t < 6; t++) {
+      const hit = placedPills.find((b) => !(lx + pw < b[0] || lx > b[0] + b[2] || ly + ph < b[1] || ly > b[1] + b[3]));
       if (!hit) break;
       ly = hit[1] + hit[3] + 3 * inv;
     }
     lx = Math.max(vx + 6 * inv, Math.min(vx + vw - pw - 6 * inv, lx));
     ly = Math.max(vy + 6 * inv, Math.min(vy + vh - ph - 6 * inv, ly));
-    placedLabels.push([lx, ly, pw, ph]);
+    placedPills.push([lx, ly, pw, ph]);
     parts.push(`<g>
-      <rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${pw.toFixed(1)}" height="${ph.toFixed(1)}" rx="${(ph/2).toFixed(1)}" fill="#0A101B" fill-opacity="0.92" stroke="${color}" stroke-opacity="0.65" stroke-width="${(0.9*inv).toFixed(2)}"/>
-      <text x="${(lx + padX).toFixed(1)}" y="${(ly + ph * 0.72).toFixed(1)}" fill="${color}" font-size="${fs.toFixed(1)}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">${esc(text)}</text>
+      <rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${pw.toFixed(1)}" height="${ph.toFixed(1)}" rx="${(ph/2).toFixed(1)}" class="el-bg" style="stroke:${color};stroke-opacity:0.62;stroke-width:${(1*inv).toFixed(2)}"/>
+      <text x="${(lx + pw / 2).toFixed(1)}" y="${(ly + ph * 0.69).toFixed(1)}" text-anchor="middle" class="el-t" style="fill:${color};font-size:${fs.toFixed(1)}px">${esc(text)}</text>
     </g>`);
+  };
+
+  // 3-layer animated quadratic arc with optional mid-arc latency pill
+  const drawArc = (p0, p2, color, opts = {}) => {
+    const dist = Math.hypot(p2[0] - p0[0], p2[1] - p0[1]);
+    if (dist < 3) return;
+    const lift = opts.lift ?? 18;
+    const mx = (p0[0] + p2[0]) / 2;
+    const my = (p0[1] + p2[1]) / 2 - Math.min(110, dist * 0.23 + lift * inv);
+    const id = `wm-p${arcSeq++}`;
+    const d = `M${p0[0].toFixed(1)} ${p0[1].toFixed(1)} Q${mx.toFixed(1)} ${my.toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+    const op = opts.opacity ?? 0.92;
+    const cls = opts.dashed ? "he dash" : "he";
+    parts.push(`<path id="${id}" d="${d}" class="${cls}" style="stroke:${color};stroke-width:${((opts.w||1.8)*inv).toFixed(2)};opacity:${(op*(opts.dashed?0.58:0.46)).toFixed(2)}"/>`);
+    if (op >= 0.55) {
+      parts.push(`<path d="${d}" class="he-flow" style="stroke:${color};stroke-width:${((opts.w||2.1)*inv).toFixed(2)};opacity:${(op*0.88).toFixed(2)}"/>`);
+      const dur = Math.max(1.5, Math.min(5.2, dist / 145)).toFixed(2);
+      const pr = (2.5 * inv).toFixed(2);
+      parts.push(`<circle r="${pr}" class="pk" style="fill:${color};color:${color}"><animateMotion dur="${dur}s" begin="0s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>`);
+      parts.push(`<circle r="${pr}" class="pk" style="fill:${color};color:${color}"><animateMotion dur="${dur}s" begin="-${(dur/2).toFixed(2)}s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>`);
+    }
+    if (opts.pill && op >= 0.6) {
+      // Exact quadratic Bezier midpoint at t=0.5
+      const qx = 0.25 * p0[0] + 0.5 * mx + 0.25 * p2[0];
+      const qy = 0.25 * p0[1] + 0.5 * my + 0.25 * p2[1];
+      drawMidPill(qx, qy, opts.pill, color);
+    }
+  };
+
+  const drawNode = (pt, color, opts = {}) => {
+    const major = Boolean(opts.major);
+    const r = (major ? 4.4 : 3.2) * inv;
+    const rr = (major ? 8.5 : 5.8) * inv;
+    if (opts.pulse) {
+      parts.push(`<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${rr.toFixed(2)}" class="wm-ring" style="stroke:${color};stroke-width:${(1.2*inv).toFixed(2)}"/>`);
+    } else {
+      parts.push(`<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${rr.toFixed(2)}" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-opacity="0.45" stroke-width="${(1*inv).toFixed(2)}"/>`);
+    }
+    parts.push(`<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${r.toFixed(2)}" class="wm-node" style="fill:${color};color:${color}"/>`);
+  };
+
+  const drawCityLabel = (pt, title, sub, color, dx = 10, dy = -4, align = "start") => {
+    const fs = 11.4 * inv, sfs = 9.5 * inv;
+    const x = pt[0] + dx * inv;
+    const y = pt[1] + dy * inv;
+    parts.push(`<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" text-anchor="${align}" class="city-lbl" style="font-size:${fs.toFixed(1)}px;fill:#F1F5FA">${esc(title)}</text>`);
+    if (sub) {
+      parts.push(`<text x="${x.toFixed(1)}" y="${(y + 12.5 * inv).toFixed(1)}" text-anchor="${align}" class="city-sub" style="font-size:${sfs.toFixed(1)}px;fill:${color}">${esc(sub)}</text>`);
+    }
   };
 
   let segCount = 0;
@@ -672,82 +845,96 @@ function renderRouteMap(st) {
   const focusedWaypoints = showDirectPrimary ? extractMapWaypoints(focusedSvc.hops, localLL, null, localLL) : [];
   const underlayWaypoints = extractMapWaypoints(rt.underlay_hops, localLL, entryLL || egressLL, localLL);
 
-  // A) Proxy tunnel overlay chain: Local -> underlay waypoints -> proxy entry -> (dashed encrypted tunnel) -> egress hub
-  const proxyOpacity = (showDirectPrimary && focusedWaypoints.length > 0) ? 0.30 : 0.92;
+  // A) Proxy underlay & encrypted tunnel chain
+  const proxyOp = (showDirectPrimary && focusedWaypoints.length > 0) ? 0.25 : 0.94;
   let cursor = localPt;
   for (const wp of underlayWaypoints) {
-    const p = toXY(projectPacific(wp.lat, wp.lon));
-    drawArc(cursor, p, "#8B9CFF", { lift: 10, opacity: proxyOpacity });
-    drawNode(p, "#8B9CFF", false);
-    if (proxyOpacity > 0.5) drawPill(p, `${wp.label}${typeof wp.rtt==="number"?" "+wp.rtt.toFixed(0)+"ms":""}`, "#8B9CFF", -54, -18, true);
+    const p = toXY(projectPacific(wp.lat, wp.lon, mapView.mode));
+    drawArc(cursor, p, "#8B9CFF", { lift: 8, opacity: proxyOp });
+    drawNode(p, "#8B9CFF");
+    if (proxyOp > 0.5) drawCityLabel(p, wp.label, typeof wp.rtt === "number" ? `${wp.rtt.toFixed(0)} ms` : "", "#8B9CFF", -10, -4, "end");
     cursor = p; segCount++;
   }
   if (entryPt) {
-    drawArc(cursor, entryPt, "#F5B454", { lift: 12, opacity: proxyOpacity });
+    const entryPill = typeof rt.proxy_entry_rtt_ms === "number" ? `入口 ${rt.proxy_entry_rtt_ms.toFixed(0)} ms` : "";
+    drawArc(cursor, entryPt, "#F5B454", { lift: 10, opacity: proxyOp, pill: proxyOp > 0.5 ? entryPill : "" });
     cursor = entryPt; segCount++;
   }
   if (egressPt) {
-    // Dashed amber line indicates encrypted proxy relay tunnel (hops inside provider backbone are invisible)
-    drawArc(cursor, egressPt, entryPt ? "#F5B454" : "#2DD4BF", { lift: 14, opacity: proxyOpacity, dashed: Boolean(entryPt), beads: !entryPt });
+    drawArc(cursor, egressPt, entryPt ? "#2DD4BF" : "#2DD4BF", {
+      lift: 14, opacity: proxyOp, dashed: Boolean(entryPt),
+      pill: (proxyOp > 0.5 && entryPt) ? "加密专线" : "",
+    });
     segCount++;
   }
 
-  // B) Proxy Egress -> Service destination arcs (dashed because outbound routers behind remote proxy are inferred via public BGP / CDN headers)
+  // B) Outbound proxy egress -> destination services (dashed because routers behind remote proxy are inferred)
   const hubPt = egressPt || localPt;
   svcs.forEach((s, idx) => {
     if (typeof s.edge_lat !== "number" || typeof s.edge_lon !== "number") return;
-    const dst = toXY(projectPacific(s.edge_lat, s.edge_lon));
+    const dst = toXY(projectPacific(s.edge_lat, s.edge_lon, mapView.mode));
     const col = svcColor(s, idx);
     const active = !focusedSvc || focusedSvc.id === s.id;
-    drawArc(hubPt, dst, col, { lift: 16 + idx * 12, opacity: active ? (focusedWaypoints.length ? 0.36 : 0.88) : 0.14, dashed: true, beads: active && !focusedWaypoints.length });
-    drawNode(dst, col, active && Boolean(focusedSvc));
+    const short = (s.name || "").split(/\s+/)[0];
+    const midText = active && !focusedWaypoints.length
+      ? `${short} · ${typeof s.total_ms === "number" ? s.total_ms.toFixed(0) + " ms" : "--"}`
+      : "";
+    drawArc(hubPt, dst, col, {
+      lift: 14 + idx * 14,
+      opacity: active ? (focusedWaypoints.length ? 0.28 : 0.92) : 0.14,
+      dashed: true,
+      pill: midText,
+    });
+    drawNode(dst, col, { major: active && Boolean(focusedSvc) });
     if (active) {
-      const short = (s.name || "").split(/\s+/)[0];
-      const city = s.edge_city || s.cdn_pop || s.host;
-      drawPill(dst, `${short} · ${city}${typeof s.total_ms==="number" ? " ("+s.total_ms.toFixed(0)+"ms)" : ""}`, col, -38, -22, false);
+      const city = (s.edge_city || s.cdn_pop || s.host).replace(/\s*\(.*?\)/g, "");
+      const onRight = dst[0] > W * 0.65;
+      drawCityLabel(dst, city, s.cdn_pop || short, col, onRight ? -10 : 10, (idx % 2 === 0 ? -6 : 12), onRight ? "end" : "start");
     }
     if (active) segCount++;
   });
 
-  // C) When viewing direct physical trace (e.g. GitHub: Beijing -> HK -> SG),
-  // draw its full real hop-by-hop chain directly on the map!
+  // C) Highlighted direct physical multi-hop chain (e.g. Beijing -> HK -> SG -> GitHub)
   if (showDirectPrimary && focusedWaypoints.length > 0) {
     let fCur = localPt;
     focusedWaypoints.forEach((wp, wi) => {
-      const p = toXY(projectPacific(wp.lat, wp.lon));
-      drawArc(fCur, p, "#38BDF8", { lift: 12 + wi * 4, opacity: 0.96, w: 2.4 });
-      drawNode(p, "#38BDF8", wi === focusedWaypoints.length - 1);
-      const tag = `#${wp.hop} ${wp.label}${typeof wp.rtt==="number" ? " " + wp.rtt.toFixed(0) + "ms" : ""}`;
-      drawPill(p, tag, "#38BDF8", 10, wi % 2 === 0 ? -18 : 8, false);
+      const p = toXY(projectPacific(wp.lat, wp.lon, mapView.mode));
+      const isLast = wi === focusedWaypoints.length - 1;
+      drawArc(fCur, p, "#38BDF8", {
+        lift: 10 + wi * 5, opacity: 0.98, w: 2.3,
+        pill: typeof wp.rtt === "number" ? `直连 #${wp.hop} · ${wp.rtt.toFixed(0)} ms` : "",
+      });
+      drawNode(p, "#38BDF8", { major: isLast, pulse: isLast });
+      drawCityLabel(p, wp.label, isLast ? `${focusedSvc.name} 真实机房` : `第 ${wp.hop} 跳`, "#38BDF8", 11, wi % 2 === 0 ? -4 : 10, "start");
       fCur = p; segCount++;
     });
   }
 
-  // D) Major anchor nodes & pills on top
-  drawNode(localPt, "#F472B6", false);
-  drawPill(localPt, `本机 · ${lg.city || "本地"}${lg.isp ? " (" + lg.isp.split("·")[0].trim() + ")" : ""}`, "#F472B6", -110, -24, false);
+  // D) Major anchor nodes & clean stroked city titles (never colliding with mid-arc latency pills)
+  drawNode(localPt, "#F472B6", { major: false, pulse: true });
+  drawCityLabel(localPt, `本机 · ${lg.city || "本地"}`, lg.isp ? lg.isp.split("·")[0].trim() : "", "#F472B6", -11, -6, "end");
+
   if (entryPt) {
-    drawNode(entryPt, "#F5B454", true);
-    const eLbl = `中转 · ${pe.city || pe.country || "专线"}${typeof rt.proxy_entry_rtt_ms==="number" ? " (" + rt.proxy_entry_rtt_ms.toFixed(0) + "ms)" : ""}`;
-    drawPill(entryPt, eLbl, "#F5B454", -115, 8, false);
+    drawNode(entryPt, "#F5B454", { major: true, pulse: proxyOp > 0.5 });
+    drawCityLabel(entryPt, `中转 · ${pe.city || pe.country || "入口"}`, pe.ip || "", "#F5B454", -12, 12, "end");
   }
   if (egressPt) {
-    drawNode(egressPt, "#2DD4BF", true);
-    drawPill(egressPt, `落地 · ${eg.city || ""}${eg.country ? " (" + eg.country + ")" : ""}`, "#2DD4BF", 10, 8, false);
+    drawNode(egressPt, "#2DD4BF", { major: true, pulse: true });
+    drawCityLabel(egressPt, `落地 · ${eg.city || ""}${eg.country ? " (" + eg.country + ")" : ""}`, eg.asn || eg.ip || "", "#2DD4BF", 12, 10, "start");
   }
 
   svg.innerHTML = parts.join("");
   const sub = $("route-map-subtitle");
   if (sub) {
     sub.textContent = showDirectPrimary && focusedWaypoints.length > 0
-      ? `当前视角：${focusedSvc.name} 物理直连对照（青蓝实线：${focusedWaypoints.map(w => w.label).join(" → ")}；淡虚线：代理通道对照）`
+      ? `物理直连对照（${focusedSvc.name}）：青蓝实线为本机实测多跳 ${focusedWaypoints.map(w => w.label).join(" → ")}，虚线为代理对照`
       : (focusedSvc
-        ? `当前视角：${focusedSvc.name} 代理通道（${lg.city || "本地"} → ${pe?.city || "代理入口"} ⇢ ${eg.city || eg.country || "海外落地"} ⇢ ${focusedSvc.name}，虚线为隧道/BGP估算段）`
-        : `滚轮缩放 · 拖拽平移 · 当前落地：${eg.city || "--"} (${eg.country || "--"})，支持任意国家/地区自动适配`);
+        ? `${focusedSvc.name} 代理路径：${lg.city || "本地"} → ${pe?.city || "代理入口"} ⇢ ${eg.city || eg.country || "海外落地"} ⇢ ${focusedSvc.name}`
+        : `${mapView.mode === "pacific_core" ? "跨太平洋核心视野（3×空间利用率）" : "完整全球视野"} · 当前落地 ${eg.city || "--"} (${eg.country || "--"}) · 滚轮缩放 / 拖拽平移`);
   }
   const cap = $("route-map-caption");
   if (cap) {
-    cap.textContent = `太平洋视角 · 缩放 ${mapView.zoom.toFixed(1)}× · 共 ${Math.max(1, segCount)} 段地理路径`;
+    cap.textContent = `${mapView.mode === "pacific_core" ? "太平洋核心" : "全球"} · 缩放 ${mapView.zoom.toFixed(1)}× · ${Math.max(1, segCount)} 段链路`;
   }
 }
 
@@ -780,7 +967,10 @@ function renderRoute(st) {
     <div class="card"><h3>中转入口与骨干线路</h3><strong>${esc(rt.transit_mode || rt.backbone_tag || "等待识别")}</strong><div class="muted mono">${esc(peSub)}</div></div>
     <div class="card"><h3>海外统一落地</h3><strong class="mono">${esc((eg.city || "--") + (eg.country ? " ("+eg.country+")" : ""))}</strong><div class="muted mono">${esc(eg.ip || "--")} · ${esc(eg.isp || eg.asn || "")}</div></div>`;
 
-  // End-to-end flow topology SVG
+  // Global zoomable high-density dot-matrix map
+  renderRouteMap(st);
+
+  // End-to-end flow topology SVG ("一张图看全貌" — net.zuoluo.tv style with border line, animated particles & direct bypass lane)
   const svg = $("route-flow-svg");
   const cols = ["#F5B454", "#F472B6", "#60A5FA", "#4ADE80", "#C4A1FF", "#FB923C"];
   const rightNodes = svcs.length ? svcs : [
@@ -788,43 +978,122 @@ function renderRoute(st) {
     { id: "claude", name: "Claude (Anthropic)", host: "api.anthropic.com", ok: false },
     { id: "codex", name: "Codex (OpenAI)", host: "api.openai.com", ok: false },
   ];
-  const h = Math.max(240, rightNodes.length * 64 + 32);
-  svg.setAttribute("viewBox", `0 0 920 ${h}`);
-  svg.style.height = `${h}px`;
-  const midY = h / 2;
-  const step = (h - 32) / rightNodes.length;
+  const localLL = [typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41];
+  const directLaneSvc = (routeFocusId ? svcs.find((s) => s.id === routeFocusId && s.hops && s.hops.length) : null)
+    || svcs.find((s) => s.hops && s.hops.length && extractMapWaypoints(s.hops, localLL, null, localLL).length > 0);
+  const directWps = directLaneSvc ? extractMapWaypoints(directLaneSvc.hops, localLL, null, localLL) : [];
+
+  const mainH = Math.max(255, rightNodes.length * 64 + 62);
+  const laneH = directLaneSvc && directWps.length ? 92 : 0;
+  const totalH = mainH + laneH;
+  svg.setAttribute("viewBox", `0 0 1040 ${totalH}`);
+  svg.style.height = `${totalH}px`;
+  const midY = 50 + (mainH - 64) / 2;
+  const step = (mainH - 66) / rightNodes.length;
+  const borderX = 500;
+  const egTitle = `${eg.city || "海外落地"}${eg.country ? " · " + eg.country : ""}`;
+
+  const flowEdge = (id, d, color, opts = {}) => {
+    const op = opts.opacity ?? 0.92;
+    const dur = opts.dur || "2.1";
+    const cls = opts.dashed ? "he dash" : "he";
+    let s = `<path id="${id}" d="${d}" class="${cls}" style="stroke:${color};stroke-width:${opts.w||1.8};opacity:${(op*(opts.dashed?0.55:0.44)).toFixed(2)}"/>`;
+    if (op >= 0.5) {
+      s += `<path d="${d}" class="he-flow" style="stroke:${color};stroke-width:2.1;opacity:${(op*0.88).toFixed(2)}"/>`;
+      s += `<circle r="2.6" class="pk" style="fill:${color};color:${color}"><animateMotion dur="${dur}s" begin="0s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>`;
+      s += `<circle r="2.6" class="pk" style="fill:${color};color:${color}"><animateMotion dur="${dur}s" begin="-${(Number(dur)/2).toFixed(2)}s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>`;
+    }
+    return s;
+  };
+  const edgePill = (cx, cy, text, color) => {
+    const pw = Math.max(46, text.length * 7.2 + 14);
+    return `<g><rect x="${(cx-pw/2).toFixed(1)}" y="${(cy-9).toFixed(1)}" width="${pw.toFixed(1)}" height="18" rx="9" class="el-bg" style="stroke:${color};stroke-opacity:.6"/><text x="${cx.toFixed(1)}" y="${(cy+3.5).toFixed(1)}" text-anchor="middle" class="el-t" style="fill:${color};font-size:10px">${esc(text)}</text></g>`;
+  };
+
   const curves = rightNodes.map((s, i) => {
     const c = s.severity === "Critical" ? "#F37868" : cols[i % cols.length];
-    const y = 16 + step * (i + 0.5);
+    const y = 52 + step * (i + 0.5);
     const active = !routeFocusId || routeFocusId === s.id;
-    const op = active ? "0.92" : "0.26";
-    const sw = routeFocusId === s.id ? "2.4" : "1.2";
-    return `
-      <path d="M 605 ${midY} C 650 ${midY}, 650 ${y}, 695 ${y}" fill="none" stroke="${c}" stroke-width="${active ? 2.2 : 1.3}" opacity="${op}"/>
-      <g style="cursor:pointer;" onclick="setRouteFocus('${esc(s.id)}')">
-        <rect x="695" y="${y-22}" width="212" height="44" rx="10" fill="#0D1420" stroke="${c}" stroke-width="${sw}" stroke-opacity="${active ? 0.85 : 0.35}"/>
-        <text x="708" y="${y-4}" fill="#F1F5FA" font-size="12" font-weight="600" opacity="${op}">${esc(s.name)}</text>
-        <text x="708" y="${y+13}" fill="${c}" font-size="11" class="mono" opacity="${op}">${esc(fmtMs(s.total_ms))} · ${esc(s.cdn_pop || s.edge_city || "--")}</text>
+    const op = active ? 0.94 : 0.22;
+    const sw = routeFocusId === s.id ? "2.2" : "1.2";
+    const d = `M 702 ${midY.toFixed(1)} C 745 ${midY.toFixed(1)}, 745 ${y.toFixed(1)}, 790 ${y.toFixed(1)}`;
+    const msTag = typeof s.total_ms === "number" ? `${s.total_ms.toFixed(0)} ms` : "--";
+    return flowEdge(`hd-s${i}`, d, c, { opacity: op, dashed: true, dur: "2.2" }) +
+      (active ? edgePill(746, (midY + y) / 2, msTag, c) : "") +
+      `<g style="cursor:pointer;" onclick="setRouteFocus('${esc(s.id)}')">
+        <rect x="790" y="${(y-23).toFixed(1)}" width="234" height="46" rx="10" fill="#0D1420" stroke="${c}" stroke-width="${sw}" stroke-opacity="${active ? 0.85 : 0.30}"/>
+        <circle cx="804" cy="${(y-5).toFixed(1)}" r="3.5" fill="${c}" opacity="${op}"/>
+        <text x="814" y="${(y-1).toFixed(1)}" fill="#F1F5FA" font-size="12" font-weight="600" opacity="${op}">${esc(s.name)}</text>
+        <text x="804" y="${(y+15).toFixed(1)}" fill="${c}" font-size="10.5" class="mono" opacity="${op}">${esc(s.cdn_pop || s.edge_city || "--")}${s.is_fake_ip ? " · Fake-IP" : ""}</text>
       </g>`;
   }).join("");
+
+  let directLaneHtml = "";
+  if (directLaneSvc && directWps.length) {
+    const ly = mainH + 54;
+    const viaChain = directWps.map((w) => w.label).join(" → ");
+    const dMs = directLaneSvc.direct_ms ?? directWps[directWps.length - 1]?.rtt;
+    const dTag = typeof dMs === "number" ? `物理直连 ${dMs.toFixed(0)} ms` : "物理直连";
+    const diffHint = (typeof dMs === "number" && typeof directLaneSvc.total_ms === "number" && dMs + 10 < directLaneSvc.total_ms)
+      ? `（比代理快 ${(directLaneSvc.total_ms - dMs).toFixed(0)} ms）` : "";
+    directLaneHtml = `
+      <path d="M 16 ${mainH + 8} L 1024 ${mainH + 8}" class="zone-line faint"/>
+      <text x="22" y="${mainH + 26}" class="zone-lbl" style="fill:#38BDF8;">物理直连对照通道（绕开代理，不经过中转与海外落地）</text>
+      ${flowEdge("hd-dir-1", `M 206 ${ly} L 490 ${ly}`, "#38BDF8", { opacity: 0.92, dur: "2.0" })}
+      ${flowEdge("hd-dir-2", `M 696 ${ly} L 790 ${ly}`, "#38BDF8", { opacity: 0.92, dur: "1.6" })}
+      ${edgePill(348, ly, "企业/宽带直出", "#38BDF8")}
+      ${edgePill(743, ly, dTag, "#38BDF8")}
+      <rect x="16" y="${ly-20}" width="190" height="40" rx="9" fill="#0D1420" stroke="#38BDF8" stroke-opacity="0.55"/>
+      <text x="28" y="${ly-3}" fill="#F1F5FA" font-size="11.5" font-weight="600">本机物理网卡直出</text>
+      <text x="28" y="${ly+12}" fill="#38BDF8" font-size="10.5" class="mono">${esc(lg.city || "本地")} · 不走代理</text>
+      <rect x="490" y="${ly-20}" width="206" height="40" rx="9" fill="#0D1420" stroke="#38BDF8" stroke-opacity="0.65"/>
+      <text x="502" y="${ly-3}" fill="#F1F5FA" font-size="11.5" font-weight="600">实测直连经过</text>
+      <text x="502" y="${ly+12}" fill="#38BDF8" font-size="10.5" class="mono">${esc(viaChain)}</text>
+      <g style="cursor:pointer;" onclick="setRouteFocus('${esc(directLaneSvc.id)}');setRouteHopView('direct');">
+        <rect x="790" y="${ly-20}" width="234" height="40" rx="9" fill="#0C1C26" stroke="#38BDF8" stroke-width="1.5"/>
+        <text x="802" y="${ly-3}" fill="#F1F5FA" font-size="11.5" font-weight="600">${esc(directLaneSvc.name)} 真实机房${esc(diffHint)}</text>
+        <text x="802" y="${ly+12}" fill="#38BDF8" font-size="10.5" class="mono">${esc(directLaneSvc.host)} · 点击看 ${directLaneSvc.hops.length} 跳</text>
+      </g>`;
+  }
+
   const midTitle = pe && pe.ip && pe.ip !== eg.ip ? `中转入口 · ${pe.city || pe.country || "专线"}` : (rt.proxy_mode || "代理 / TUN");
   const midSub = pe && pe.ip ? `${pe.ip}${typeof rt.proxy_entry_rtt_ms === "number" ? " · " + rt.proxy_entry_rtt_ms.toFixed(0) + "ms" : ""}` : (rt.backbone_tag || "点击探测");
-  svg.innerHTML = `
-    <path d="M 192 ${midY} C 215 ${midY}, 215 ${midY}, 240 ${midY}" fill="none" stroke="#2DD4BF" stroke-width="2"/>
-    <path d="M 412 ${midY} C 435 ${midY}, 435 ${midY}, 460 ${midY}" fill="none" stroke="#F5B454" stroke-width="2" stroke-dasharray="${pe && pe.ip !== eg.ip ? "5 4" : "none"}"/>
-    <rect x="12" y="${midY-28}" width="180" height="56" rx="10" fill="#0D1420" stroke="#2DD4BF" stroke-opacity="0.65"/>
-    <text x="24" y="${midY-7}" fill="#F1F5FA" font-size="12.5" font-weight="600">本机 · ${esc(lg.city || "本地")}</text>
-    <text x="24" y="${midY+13}" fill="#2DD4BF" font-size="11" class="mono">${esc(lg.ip || st.gateway_ip || "--")}</text>
-    <rect x="240" y="${midY-28}" width="172" height="56" rx="10" fill="#0D1420" stroke="#F5B454" stroke-opacity="0.72"/>
-    <text x="252" y="${midY-7}" fill="#F1F5FA" font-size="12" font-weight="600">${esc(midTitle)}</text>
-    <text x="252" y="${midY+13}" fill="#F5B454" font-size="11" class="mono">${esc(midSub)}</text>
-    <rect x="460" y="${midY-28}" width="145" height="56" rx="10" fill="#0C1D1D" stroke="#2DD4BF" stroke-width="1.5"/>
-    <text x="472" y="${midY-7}" fill="#F1F5FA" font-size="12" font-weight="600">${esc(eg.city || "海外落地")} ${esc(eg.country || "")}</text>
-    <text x="472" y="${midY+13}" fill="#2DD4BF" font-size="11" class="mono">${esc(eg.ip || "--")}</text>
-    ${curves}`;
+  const rttMidPill = typeof rt.proxy_entry_rtt_ms === "number" ? `${rt.proxy_entry_rtt_ms.toFixed(0)} ms` : "骨干";
+  const isRelayTunnel = Boolean(pe && pe.ip && pe.ip !== eg.ip);
 
-  // Global zoomable map
-  renderRouteMap(st);
+  svg.innerHTML = `
+    <defs>
+      <pattern id="hero-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+        <circle cx="1" cy="1" r="0.8" fill="#182232"/>
+      </pattern>
+    </defs>
+    <rect x="0" y="0" width="1040" height="${totalH}" fill="url(#hero-grid)"/>
+    <path d="M ${borderX} 14 L ${borderX} ${mainH - 8}" class="zone-line"/>
+    <text x="${borderX - 12}" y="26" text-anchor="end" class="zone-lbl">境内</text>
+    <text x="${borderX + 12}" y="26" text-anchor="start" class="zone-lbl">境外 · ${esc(egTitle)}</text>
+    <text x="111" y="44" text-anchor="middle" class="col-cap">本机入口</text>
+    <text x="368" y="44" text-anchor="middle" class="col-cap">国内中转 / 网关</text>
+    <text x="615" y="44" text-anchor="middle" class="col-cap">海外统一落地</text>
+    <text x="907" y="44" text-anchor="middle" class="col-cap">目标服务（点击聚焦）</text>
+    ${flowEdge("hd-e0", `M 206 ${midY.toFixed(1)} L 274 ${midY.toFixed(1)}`, "#2DD4BF", { opacity: 0.94, dur: "1.6" })}
+    ${flowEdge("hd-e1", `M 462 ${midY.toFixed(1)} L 528 ${midY.toFixed(1)}`, "#F5B454", { opacity: 0.94, dashed: isRelayTunnel, dur: "1.8" })}
+    ${edgePill(240, midY - 18, rttMidPill, "#2DD4BF")}
+    ${edgePill(495, midY - 18, isRelayTunnel ? "加密专线" : "隧道", "#F5B454")}
+    <rect x="16" y="${(midY-30).toFixed(1)}" width="190" height="60" rx="11" fill="#0D1420" stroke="#F472B6" stroke-opacity="0.72"/>
+    <text x="28" y="${(midY-9).toFixed(1)}" fill="#F1F5FA" font-size="12.5" font-weight="600">本机 · ${esc(lg.city || "本地")}</text>
+    <text x="28" y="${(midY+7).toFixed(1)}" fill="#93A1B5" font-size="10.5">${esc(lg.isp || "本地网络")}</text>
+    <text x="28" y="${(midY+22).toFixed(1)}" fill="#F472B6" font-size="10.5" class="mono">${esc(lg.ip || st.gateway_ip || "--")}</text>
+    <rect x="274" y="${(midY-30).toFixed(1)}" width="188" height="60" rx="11" fill="#0D1420" stroke="#F5B454" stroke-opacity="0.78"/>
+    <text x="286" y="${(midY-9).toFixed(1)}" fill="#F1F5FA" font-size="12.5" font-weight="600">${esc(midTitle)}</text>
+    <text x="286" y="${(midY+7).toFixed(1)}" fill="#93A1B5" font-size="10.5">${esc(rt.transit_mode || rt.backbone_tag || "--")}</text>
+    <text x="286" y="${(midY+22).toFixed(1)}" fill="#F5B454" font-size="10.5" class="mono">${esc(midSub)}</text>
+    <rect x="524" y="${(midY-34).toFixed(1)}" width="182" height="68" rx="13" class="hub-ring"/>
+    <rect x="528" y="${(midY-30).toFixed(1)}" width="174" height="60" rx="11" fill="#0C1D1D" stroke="#2DD4BF" stroke-width="1.6"/>
+    <text x="540" y="${(midY-9).toFixed(1)}" fill="#F1F5FA" font-size="12.5" font-weight="600">${esc(egTitle)}</text>
+    <text x="540" y="${(midY+7).toFixed(1)}" fill="#93A1B5" font-size="10.5">${esc(eg.asn || eg.isp || "--")}</text>
+    <text x="540" y="${(midY+22).toFixed(1)}" fill="#2DD4BF" font-size="10.5" class="mono">${esc(eg.ip || "--")}</text>
+    ${curves}
+    ${directLaneHtml}`;
 
   const visibleSvcs = routeFocusId ? svcs.filter((s) => s.id === routeFocusId) : svcs;
   const fmtBgpInline = (b) => {
@@ -844,7 +1113,6 @@ function renderRoute(st) {
   const activeView = effectiveHopView(focusedSvc);
   const underlayHops = rt.underlay_hops || [];
   const hops = (activeView === "direct" && hasDirectHops) ? focusedSvc.hops : underlayHops;
-  const localLL = [typeof lg.lat === "number" ? lg.lat : 39.90, typeof lg.lon === "number" ? lg.lon : 116.41];
 
   // Dual-path switcher buttons
   const swEl = $("route-path-switch");
@@ -978,13 +1246,13 @@ function renderRoute(st) {
         ? `<span class="good mono">0%</span>`
         : (allRateLimited ? `<span class="badge Muted">限速 (正常)</span>` : `<span class="warn mono">有丢包</span>`);
       return `<tr class="hop-group-row" onclick="toggleHopCollapse()" title="点击展开全部逐跳明细">
-        <td class="mono">${hopSpan}</td>
+        <td class="mono nowrap">${hopSpan}</td>
         <td class="mono">${esc(ipSummary)} <span class="muted">(${g.items.length} 跳)</span></td>
         <td><strong>${esc(g.title)}</strong></td>
         <td class="muted">${esc(asns.slice(0, 2).join(" / ") || "--")}</td>
-        <td>${tags.slice(0, 2).map((t) => `<span class="badge ${g.items[0].isPriv ? "Muted" : "Info"}">${esc(t)}</span>`).join(" ")}</td>
-        <td>${lossBadge}</td>
-        <td class="mono">${rttSummary}</td>
+        <td><div class="tag-stack">${tags.slice(0, 2).map((t) => `<span class="badge ${g.items[0].isPriv ? "Muted" : "Info"}">${esc(t)}</span>`).join("")}</div></td>
+        <td class="nowrap">${lossBadge}</td>
+        <td class="mono nowrap">${rttSummary}</td>
       </tr>`;
     }).join("");
   } else {
@@ -998,15 +1266,15 @@ function renderRoute(st) {
       const badges = [
         tagTxt ? `<span class="badge ${isPriv ? "Muted" : "Info"}">${esc(tagTxt)}</span>` : "",
         role ? `<span class="badge Muted">${esc(role)}</span>` : "",
-      ].filter(Boolean).join(" ");
+      ].filter(Boolean).join("");
       return `<tr>
-        <td class="mono">#${h.hop}</td>
-        <td class="mono">${esc(h.ip || "* (禁 ICMP)")}</td>
+        <td class="mono nowrap">#${h.hop}</td>
+        <td class="mono nowrap">${esc(h.ip || "* (禁 ICMP)")}</td>
         <td>${esc(loc)}</td>
         <td class="muted">${esc(asnTxt)}</td>
-        <td>${badges}</td>
-        <td>${lossCell}</td>
-        <td class="mono">${esc(fmtMs(h.rtt_ms))}${typeof h.best_ms==="number"&&typeof h.worst_ms==="number" ? ` (${h.best_ms.toFixed(0)}/${h.worst_ms.toFixed(0)}${typeof h.stdev_ms==="number" ? " ±"+h.stdev_ms.toFixed(1) : ""})` : ""}</td>
+        <td><div class="tag-stack">${badges}</div></td>
+        <td class="nowrap">${lossCell}</td>
+        <td class="mono nowrap">${esc(fmtMs(h.rtt_ms))}${typeof h.best_ms==="number"&&typeof h.worst_ms==="number" ? ` (${h.best_ms.toFixed(0)}/${h.worst_ms.toFixed(0)}${typeof h.stdev_ms==="number" ? " ±"+h.stdev_ms.toFixed(1) : ""})` : ""}</td>
       </tr>`;
     }).join("");
   }

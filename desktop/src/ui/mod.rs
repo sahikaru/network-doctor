@@ -23,7 +23,7 @@ use crate::model::{
     TelemetryState, WorkerCommand, format_bytes_per_sec, format_bytes_total,
 };
 use crate::tray::TrayController;
-use charts::{ChartInteraction, MapViewport, project_pacific};
+use charts::{ChartInteraction, MapViewport, is_in_pacific_core, project_map};
 use theme::{AppTheme, BadgeTone, UiPalette, mono_font_family};
 use widgets::{
     AlertKind, UiButton, alert_banner, icon_svg, progress_bar, segmented_tabs, text_input_box,
@@ -3334,15 +3334,16 @@ impl NetworkDoctorView {
             },
         );
 
-        let local_world = project_pacific(
+        let egress_latlon = rt.egress_geo.lat.zip(rt.egress_geo.lon);
+        let effective_pacific_core = self.route_map_viewport.pacific_core
+            && egress_latlon.is_none_or(|(la, lo)| is_in_pacific_core(la, lo));
+        let local_world = project_map(
             rt.local_geo.lat.unwrap_or(39.90),
             rt.local_geo.lon.unwrap_or(116.41),
+            effective_pacific_core,
         );
-        let egress_world = rt
-            .egress_geo
-            .lat
-            .zip(rt.egress_geo.lon)
-            .map(|(la, lo)| project_pacific(la, lo))
+        let egress_world = egress_latlon
+            .map(|(la, lo)| project_map(la, lo, effective_pacific_core))
             .unwrap_or(local_world);
         let egress_focus_label = format!(
             "聚焦落地区 ({})",
@@ -3384,22 +3385,33 @@ impl NetworkDoctorView {
                 mono.clone(),
             ));
 
+        let pac_btn = UiButton::new("rmap-pacific-core", pal)
+            .xsmall()
+            .label("太平洋核心")
+            .tooltip("3× 放大亚太到北美核心走廊（默认）")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.route_map_viewport.set_mode(true);
+                cx.notify();
+            }));
+        let world_btn = UiButton::new("rmap-world", pal)
+            .xsmall()
+            .label("全球视野")
+            .tooltip("切换为完整 360° 全球视图")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.route_map_viewport.set_mode(false);
+                cx.notify();
+            }));
+
         let map_controls = h_flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(4.0))
             .flex_wrap()
-            .child(
-                UiButton::new("rmap-world", pal)
-                    .ghost()
-                    .xsmall()
-                    .label("全球")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.route_map_viewport.reset();
-                        cx.notify();
-                    }))
-                    .build(),
-            )
+            .child(if effective_pacific_core {
+                pac_btn.primary_outline().build()
+            } else {
+                pac_btn.ghost().build()
+            })
             .child(
                 UiButton::new("rmap-egress", pal)
                     .outline()
@@ -3407,7 +3419,7 @@ impl NetworkDoctorView {
                     .label(egress_focus_label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.route_map_viewport
-                            .focus_point(egress_world.0, egress_world.1, 2.6);
+                            .focus_point(egress_world.0, egress_world.1, 2.4);
                         cx.notify();
                     }))
                     .build(),
@@ -3424,17 +3436,11 @@ impl NetworkDoctorView {
                     }))
                     .build(),
             )
-            .child(
-                UiButton::new("rmap-pacific", pal)
-                    .ghost()
-                    .xsmall()
-                    .label("跨太平洋")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.route_map_viewport.focus_point(0.53, 0.34, 1.45);
-                        cx.notify();
-                    }))
-                    .build(),
-            )
+            .child(if !effective_pacific_core {
+                world_btn.primary_outline().build()
+            } else {
+                world_btn.ghost().build()
+            })
             .child(
                 UiButton::new("rmap-zout", pal)
                     .ghost()
@@ -3452,7 +3458,7 @@ impl NetworkDoctorView {
                     .ghost()
                     .xsmall()
                     .label(format!("{:.1}×", self.route_map_viewport.zoom))
-                    .tooltip("点击重置为 1.0× 全球视角")
+                    .tooltip("点击重置当前模式默认缩放 (1.0×)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.route_map_viewport.reset();
                         cx.notify();
@@ -3803,11 +3809,11 @@ impl NetworkDoctorView {
                 .text_color(pal.fg_muted)
                 .child(div().w(px(54.0)).child("Hop"))
                 .child(div().w(px(136.0)).child("跃点 IP"))
-                .child(div().w(px(130.0)).child("城市 / 地区"))
+                .child(div().w(px(124.0)).child("城市 / 地区"))
                 .child(div().flex_1().min_w_0().child("ASN / 运营商"))
-                .child(div().w(px(110.0)).child("阶段 / 标签"))
-                .child(div().w(px(82.0)).child("丢包状态"))
-                .child(div().w(px(195.0)).child("延迟 (最优/峰值 · ±抖动)")),
+                .child(div().w(px(142.0)).child("阶段 / 标签"))
+                .child(div().w(px(102.0)).child("丢包状态"))
+                .child(div().w(px(185.0)).child("延迟 (最优/峰值 · ±抖动)")),
         );
 
         let hop_group_key = |h: &RouteHop| -> String {
@@ -3977,7 +3983,7 @@ impl NetworkDoctorView {
                         )
                         .child(
                             div()
-                                .w(px(130.0))
+                                .w(px(124.0))
                                 .flex_shrink_0()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(pal.fg)
@@ -3992,30 +3998,35 @@ impl NetworkDoctorView {
                                 .truncate()
                                 .child(asn_summary),
                         )
-                        .child(div().w(px(110.0)).flex_shrink_0().when(
-                            !tag_summary.is_empty(),
-                            |el| {
-                                el.child(soft_badge(
-                                    if is_priv {
-                                        BadgeTone::Neutral
-                                    } else {
-                                        BadgeTone::Info
-                                    },
-                                    tag_summary,
-                                    None,
-                                    pal,
-                                ))
-                            },
-                        ))
+                        .child(
+                            h_flex()
+                                .w(px(142.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(5.0))
+                                .flex_wrap()
+                                .when(!tag_summary.is_empty(), |el| {
+                                    el.child(soft_badge(
+                                        if is_priv {
+                                            BadgeTone::Neutral
+                                        } else {
+                                            BadgeTone::Info
+                                        },
+                                        tag_summary,
+                                        None,
+                                        pal,
+                                    ))
+                                }),
+                        )
                         .child(
                             div()
-                                .w(px(82.0))
+                                .w(px(102.0))
                                 .flex_shrink_0()
                                 .child(soft_badge(loss_tone, loss_label, None, pal)),
                         )
                         .child(
                             div()
-                                .w(px(195.0))
+                                .w(px(185.0))
                                 .flex_shrink_0()
                                 .font_family(mono.clone())
                                 .text_size(px(11.0))
@@ -4073,11 +4084,11 @@ impl NetworkDoctorView {
                     _ => "*".to_string(),
                 };
 
-                let tag_label = match (hop.carrier_tag.as_deref(), role_hint) {
-                    (Some(t), Some(r)) => Some(format!("{t} · {r}")),
-                    (Some(t), None) => Some(t.to_string()),
-                    (None, Some(r)) => Some(r.to_string()),
-                    (None, None) => None,
+                let carrier_badge = hop.carrier_tag.clone();
+                let role_tone = if role_hint == Some("终点机房") {
+                    BadgeTone::Info
+                } else {
+                    BadgeTone::Neutral
                 };
 
                 hops_table = hops_table.child(
@@ -4112,7 +4123,7 @@ impl NetworkDoctorView {
                         )
                         .child(
                             div()
-                                .w(px(130.0))
+                                .w(px(124.0))
                                 .flex_shrink_0()
                                 .text_color(pal.fg_secondary)
                                 .truncate()
@@ -4127,14 +4138,20 @@ impl NetworkDoctorView {
                                 .child(hop.asn.clone().unwrap_or_else(|| "--".to_string())),
                         )
                         .child(
-                            div()
-                                .w(px(110.0))
+                            h_flex()
+                                .w(px(142.0))
                                 .flex_shrink_0()
-                                .when_some(tag_label, |el, tag| {
+                                .items_center()
+                                .gap(px(5.0))
+                                .flex_wrap()
+                                .when_some(carrier_badge, |el, tag| {
                                     el.child(soft_badge(tag_tone, tag, None, pal))
+                                })
+                                .when_some(role_hint, |el, role| {
+                                    el.child(soft_badge(role_tone, role, None, pal))
                                 }),
                         )
-                        .child(div().w(px(82.0)).flex_shrink_0().child(if rate_limited {
+                        .child(div().w(px(102.0)).flex_shrink_0().child(if rate_limited {
                             soft_badge(
                                 BadgeTone::Neutral,
                                 format!("限速 ({loss_val:.0}%)"),
@@ -4160,7 +4177,7 @@ impl NetworkDoctorView {
                         }))
                         .child(
                             h_flex()
-                                .w(px(195.0))
+                                .w(px(185.0))
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap(px(8.0))
@@ -4224,7 +4241,7 @@ impl NetworkDoctorView {
                     )
                     .child(
                         div()
-                            .w(px(130.0))
+                            .w(px(124.0))
                             .flex_shrink_0()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.warning)
@@ -4239,13 +4256,13 @@ impl NetworkDoctorView {
                             .truncate()
                             .child(format!("代理加密专线隧道（机房内部跳不可透视）{dest_hint}")),
                     )
-                    .child(div().w(px(110.0)).flex_shrink_0().child(soft_badge(
+                    .child(div().w(px(142.0)).flex_shrink_0().child(soft_badge(
                         BadgeTone::Warning,
                         "加密专线",
                         None,
                         pal,
                     )))
-                    .child(div().w(px(82.0)).flex_shrink_0().child(soft_badge(
+                    .child(div().w(px(102.0)).flex_shrink_0().child(soft_badge(
                         BadgeTone::Success,
                         "连通",
                         None,
@@ -4253,7 +4270,7 @@ impl NetworkDoctorView {
                     )))
                     .child(
                         div()
-                            .w(px(195.0))
+                            .w(px(185.0))
                             .flex_shrink_0()
                             .font_family(mono.clone())
                             .text_color(pal.warning)
@@ -4465,46 +4482,7 @@ impl NetworkDoctorView {
             )
             .child(custom_domain_bar)
             .child(kpi_strip)
-            // Card 1: End-to-End Flow Topology
-            .child(
-                surface_card(pal)
-                    .gap(px(10.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .child(
-                                v_flex()
-                                    .gap(px(2.0))
-                                    .child(section_heading(
-                                        IconName::Network,
-                                        pal.cyan,
-                                        "一张图看全貌 · 端到端流量走向",
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(pal.fg_muted)
-                                            .child("光点表示流量方向；点击右侧任意服务/自定义域名卡片可聚焦其逐跳路径与 BGP 骨干参考"),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(soft_badge(BadgeTone::Info, "本机/局域网", None, pal))
-                                    .child(soft_badge(BadgeTone::Purple, "代理/中转", None, pal))
-                                    .child(soft_badge(BadgeTone::Warning, "Antigravity", None, pal))
-                                    .child(soft_badge(BadgeTone::Primary, "Claude", None, pal))
-                                    .child(soft_badge(BadgeTone::Success, "Codex / 自定义", None, pal)),
-                            ),
-                    )
-                    .child(flow_chart),
-            )
-            // Card 2: Zoomable Global Dot-Matrix Arc Map
+            // Card 1: Zoomable Global Dot-Matrix Arc Map (Hero, net.zuoluo.tv style)
             .child(
                 surface_card(pal)
                     .gap(px(10.0))
@@ -4527,12 +4505,51 @@ impl NetworkDoctorView {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.fg_muted)
-                                            .child("⌘+滚轮缩放 · 左键拖拽平移 · 双击复位 · 自动适配任意落地国家/地区"),
+                                            .child("默认 3× 太平洋核心视角（欧洲等节点自动切全图）· ⌘+滚轮缩放 · 左键拖拽 · 双击复位"),
                                     ),
                             )
                             .child(map_controls),
                     )
                     .child(global_map),
+            )
+            // Card 2: End-to-End Flow Topology
+            .child(
+                surface_card(pal)
+                    .gap(px(10.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(section_heading(
+                                        IconName::Network,
+                                        pal.cyan,
+                                        "一张图看全貌 · 端到端流量走向",
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.fg_muted)
+                                            .child("境内/境外分区展示；点击右侧服务或底部物理直连卡片可聚焦其逐跳路径与 BGP 骨干参考"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(soft_badge(BadgeTone::Info, "本机/局域网", None, pal))
+                                    .child(soft_badge(BadgeTone::Purple, "代理/中转", None, pal))
+                                    .child(soft_badge(BadgeTone::Warning, "Antigravity", None, pal))
+                                    .child(soft_badge(BadgeTone::Primary, "Claude", None, pal))
+                                    .child(soft_badge(BadgeTone::Success, "Codex / 自定义", None, pal)),
+                            ),
+                    )
+                    .child(flow_chart),
             )
             // Card 3: Service comparison table
             .child(

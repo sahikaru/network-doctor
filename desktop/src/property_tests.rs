@@ -37,7 +37,7 @@ use crate::model::{
     app_about_summary, app_version_tag,
 };
 use crate::storage::resolve_data_dir_with;
-use crate::ui::charts::{extract_map_waypoints, project_pacific};
+use crate::ui::charts::{extract_map_waypoints, is_in_pacific_core, project_map, project_pacific};
 use crate::web_server::parse_request_line;
 
 struct Rng(u64);
@@ -813,12 +813,30 @@ HOST: macbook                     Loss%   Snt   Last   Avg  Best  Wrst StDev
     assert!(iata_pop_geo("HKG").is_some());
     assert!(iata_pop_geo("SIN").is_some());
 
-    // 6) Pacific-centered projection invariants: Asia strictly left of US West Coast
+    // 6) Pacific-centered & Pacific-core projection invariants: Asia strictly left of US
     let (hk_x, hk_y) = project_pacific(22.31, 114.17);
     let (nrt_x, _) = project_pacific(35.68, 139.77);
     let (sjc_x, sjc_y) = project_pacific(37.34, -121.89);
     assert!(hk_x < nrt_x && nrt_x < sjc_x);
     assert!((0.0..=1.0).contains(&hk_y) && (0.0..=1.0).contains(&sjc_y));
+
+    // Pacific-core framing membership (East Asia/SE Asia/US = true; Europe = auto-fallback false)
+    assert!(is_in_pacific_core(39.90, 116.41)); // Beijing
+    assert!(is_in_pacific_core(23.95, 120.57)); // Taiwan
+    assert!(is_in_pacific_core(37.57, 126.98)); // Seoul
+    assert!(is_in_pacific_core(1.35, 103.82)); // Singapore
+    assert!(is_in_pacific_core(34.05, -118.24)); // Los Angeles
+    assert!(is_in_pacific_core(39.04, -77.49)); // Ashburn
+    assert!(!is_in_pacific_core(51.51, -0.13)); // London -> auto-fallback to full world
+    assert!(!is_in_pacific_core(50.11, 8.68)); // Frankfurt -> auto-fallback to full world
+
+    let (bj_px, bj_py) = project_map(39.90, 116.41, true);
+    let (tw_px, _) = project_map(23.95, 120.57, true);
+    let (tyo_px, _) = project_map(35.68, 139.77, true);
+    let (la_px, _) = project_map(34.05, -118.24, true);
+    let (iad_px, iad_py) = project_map(39.04, -77.49, true);
+    assert!(bj_px < tw_px && tw_px < tyo_px && tyo_px < la_px && la_px < iad_px);
+    assert!((0.0..=1.0).contains(&bj_py) && (0.0..=1.0).contains(&iad_py));
 
     // 7) Native ICMP MTR reply parser (Echo Reply Type 0 & Time Exceeded Type 11) + stats invariants
     // Construct valid macOS-style IPv4(20) + ICMP Echo Reply(8) with seq=0x0407
@@ -1026,6 +1044,8 @@ tcp4       0      0  192.168.1.10.50116     1.1.1.1.80             ESTABLISHED  
         let lon = -180.0 + (rng.gen_range_usize(3600) as f64) / 10.0;
         let (x, y) = project_pacific(lat, lon);
         assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
+        let (pc_x, pc_y) = project_map(lat, lon, true);
+        assert!((0.0..=1.0).contains(&pc_x) && (0.0..=1.0).contains(&pc_y));
         let noise = rng.gen_ascii_noise(200);
         let _ = parse_traceroute_output(&noise);
         let _ = parse_mtr_report(&noise);
