@@ -444,6 +444,10 @@ pub struct RouteHop {
     pub stdev_ms: Option<f64>,
     pub city: Option<String>,
     pub country: Option<String>,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lon: Option<f64>,
     pub asn: Option<String>,
     pub carrier_tag: Option<String>,
     pub is_private: bool,
@@ -482,6 +486,12 @@ pub struct RouteTopologyReport {
     pub running: bool,
     pub last_run: Option<DateTime<Local>>,
     pub local_geo: GeoPoint,
+    #[serde(default)]
+    pub proxy_entry_geo: Option<GeoPoint>,
+    #[serde(default)]
+    pub proxy_entry_rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub transit_mode: String,
     pub egress_geo: GeoPoint,
     pub proxy_mode: String,
     pub backbone_tag: String,

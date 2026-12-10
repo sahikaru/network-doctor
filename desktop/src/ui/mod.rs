@@ -3231,6 +3231,31 @@ impl NetworkDoctorView {
                 )
         };
 
+        let transit_title = if !rt.transit_mode.is_empty() {
+            rt.transit_mode.clone()
+        } else if !rt.backbone_tag.is_empty() {
+            rt.backbone_tag.clone()
+        } else {
+            "等待识别".to_string()
+        };
+        let transit_sub = if let Some(ref entry) = rt.proxy_entry_geo {
+            let eip = entry.ip.as_deref().unwrap_or("--");
+            let rtt = rt
+                .proxy_entry_rtt_ms
+                .map(|ms| format!(" · {ms:.0}ms"))
+                .unwrap_or_default();
+            let isp = entry
+                .isp
+                .as_deref()
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            format!("入口 {eip}{rtt}{isp}")
+        } else if !rt.proxy_mode.is_empty() {
+            format!("{} · {}", rt.proxy_mode, rt.backbone_tag)
+        } else {
+            "自动探测代理中转入口 / TUN / CN2 / 9929 / CMI".to_string()
+        };
+
         let kpi_strip = h_flex()
             .w_full()
             .gap(px(10.0))
@@ -3242,17 +3267,9 @@ impl NetworkDoctorView {
                 BadgeTone::Info,
             ))
             .child(kpi_card(
-                "代理模式与骨干线路",
-                if rt.backbone_tag.is_empty() {
-                    "等待识别".to_string()
-                } else {
-                    rt.backbone_tag.clone()
-                },
-                if rt.proxy_mode.is_empty() {
-                    "自动检测 TUN / 系统代理 / CN2 / 9929 / 163 / CMI".to_string()
-                } else {
-                    rt.proxy_mode.clone()
-                },
+                "中转入口与骨干线路",
+                transit_title,
+                transit_sub,
                 BadgeTone::Purple,
             ))
             .child(kpi_card(
@@ -3511,12 +3528,27 @@ impl NetworkDoctorView {
                 svc.trace_engine.clone(),
                 &svc.hops,
             ),
-            _ => (
-                "纯 Rust 原生免提权 MTR 逐跳追踪 (并发 28 跳 · 0 外部依赖)".to_string(),
-                "无需安装 mtr 或 sudo 密码，并发探测 28 跳 × 4 轮计算 Loss% / Avg / Best / Wrst / StDev，自动穿透 TUN 识别 CN2 GIA / 9929 / 163 / CMI".to_string(),
-                rt.trace_engine.clone(),
-                &rt.underlay_hops,
-            ),
+            _ => {
+                let (title, sub) = if let Some(ref entry) = rt.proxy_entry_geo
+                    && let Some(ref eip) = entry.ip
+                {
+                    let city = entry
+                        .city
+                        .as_deref()
+                        .or(entry.country.as_deref())
+                        .unwrap_or("代理入口");
+                    (
+                        format!("纯 Rust 原生免提权 MTR 逐跳追踪 → 代理入口 {eip} ({city})"),
+                        "已自动从本机连接表识别活跃代理中转/节点入口并穿透 TUN 物理网卡追踪全部国内/跨境骨干跳，0 外部依赖免 sudo".to_string(),
+                    )
+                } else {
+                    (
+                        "纯 Rust 原生免提权 MTR 逐跳追踪 (并发 28 跳 · 0 外部依赖)".to_string(),
+                        "无需安装 mtr 或 sudo 密码，并发探测 28 跳 × 4 轮计算 Loss% / Avg / Best / Wrst / StDev，自动穿透 TUN 识别 CN2 GIA / 9929 / 163 / CMI".to_string(),
+                    )
+                };
+                (title, sub, rt.trace_engine.clone(), &rt.underlay_hops)
+            }
         };
 
         let max_hop_ms = hops_slice
@@ -3780,7 +3812,7 @@ impl NetworkDoctorView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(pal.fg_muted)
-                                    .child("完整呈现「本机真实城市（国内直连）→ 海外代理落地 → 服务边缘 POP / 核心源站」三段跨洋弧线"),
+                                    .child("自动绘制「本机真实城市 → MTR 实测骨干中继城市 → 代理中转入口 → 海外落地 → 目标服务源站」多跳地理弧线"),
                             ),
                     )
                     .child(global_map),

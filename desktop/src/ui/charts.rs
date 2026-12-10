@@ -10,8 +10,8 @@ use gpui_kit::{
 };
 
 use crate::model::{
-    DomainProbeRecord, HistoryPoint, NearbyAp, PingSample, RouteTarget, RouteTopologyReport,
-    ServiceRouteSummary, Severity, WifiBand,
+    DomainProbeRecord, HistoryPoint, NearbyAp, PingSample, RouteHop, RouteTarget,
+    RouteTopologyReport, ServiceRouteSummary, Severity, WifiBand,
 };
 use crate::ui::theme::UiPalette;
 
@@ -1963,21 +1963,67 @@ pub fn route_flow_topology_chart(
         _ => wifi_label,
     };
 
-    let proxy_title = if report.proxy_mode.is_empty() {
-        "待探测代理 / TUN".to_string()
-    } else {
-        report.proxy_mode.clone()
-    };
-    let backbone_sub = if report.backbone_tag.is_empty() {
-        "点击右上角立即探测".to_string()
-    } else {
-        format!("线路特征：{}", report.backbone_tag)
-    };
-    let hop_meta = if report.underlay_hops.is_empty() {
-        "支持 MTR 丢包/多跳与 CN2/9929 识别".to_string()
-    } else {
-        format!("底层实测 {} 跳", report.underlay_hops.len())
-    };
+    let (proxy_title, backbone_sub, hop_meta, backbone_pill_txt) =
+        if let Some(ref entry) = report.proxy_entry_geo {
+            let distinct_from_egress = entry.ip != report.egress_geo.ip;
+            let entry_city = entry
+                .city
+                .as_deref()
+                .or(entry.country.as_deref())
+                .unwrap_or("代理入口");
+            let entry_ip = entry.ip.as_deref().unwrap_or("--");
+            let title = if distinct_from_egress {
+                format!("中转入口 · {entry_city}")
+            } else if report.proxy_mode.is_empty() {
+                format!("代理节点 · {entry_city}")
+            } else {
+                report.proxy_mode.clone()
+            };
+            let sub = if !report.transit_mode.is_empty() {
+                report.transit_mode.clone()
+            } else if let Some(ref isp) = entry.isp {
+                format!("{entry_ip} · {isp}")
+            } else {
+                entry_ip.to_string()
+            };
+            let meta = match (report.underlay_hops.len(), report.proxy_entry_rtt_ms) {
+                (n, Some(ms)) if n > 0 => format!("{entry_ip} · 实测 {n} 跳 ({ms:.0}ms)"),
+                (n, None) if n > 0 => format!("{entry_ip} · 实测 {n} 跳"),
+                (_, Some(ms)) => format!("{entry_ip} · {ms:.0} ms"),
+                _ => entry_ip.to_string(),
+            };
+            let pill = match (report.proxy_entry_rtt_ms, report.backbone_tag.as_str()) {
+                (Some(ms), _) if distinct_from_egress => format!("中转 {ms:.0}ms"),
+                (Some(ms), _) => format!("入口 {ms:.0}ms"),
+                (None, tag) if !tag.is_empty() => tag.to_string(),
+                _ => "出口隧道".to_string(),
+            };
+            (title, sub, meta, pill)
+        } else {
+            let title = if report.proxy_mode.is_empty() {
+                "待探测代理 / TUN".to_string()
+            } else {
+                report.proxy_mode.clone()
+            };
+            let sub = if !report.transit_mode.is_empty() {
+                report.transit_mode.clone()
+            } else if report.backbone_tag.is_empty() {
+                "点击右上角立即探测".to_string()
+            } else {
+                format!("线路特征：{}", report.backbone_tag)
+            };
+            let meta = if report.underlay_hops.is_empty() {
+                "支持 MTR 丢包/多跳与 CN2/9929 识别".to_string()
+            } else {
+                format!("底层实测 {} 跳", report.underlay_hops.len())
+            };
+            let pill = if report.backbone_tag.is_empty() {
+                "出口隧道".to_string()
+            } else {
+                report.backbone_tag.clone()
+            };
+            (title, sub, meta, pill)
+        };
 
     let egress_title = match (&report.egress_geo.city, &report.egress_geo.country) {
         (Some(c), Some(cc)) => format!("{c} · {cc}"),
@@ -1999,11 +2045,6 @@ pub fn route_flow_topology_chart(
     let lan_pill_txt = gw_rtt_ms
         .map(|ms| format!("{ms:.1} ms"))
         .unwrap_or_else(|| "LAN".to_string());
-    let backbone_pill_txt = if report.backbone_tag.is_empty() {
-        "出口隧道".to_string()
-    } else {
-        report.backbone_tag.clone()
-    };
 
     let mid_card_top = (canvas_h * 0.54 - 36.0).max(40.0);
     let mid_pill_top = (mid_card_top + 78.0).min(canvas_h - 26.0);
@@ -2029,7 +2070,7 @@ pub fn route_flow_topology_chart(
                 .text_size(px(11.0))
                 .text_color(zone_fg)
                 .child(div().w(relative(0.22)).child("本机真实入口"))
-                .child(div().w(relative(0.22)).child("网关 & 代理 / 骨干"))
+                .child(div().w(relative(0.22)).child("网关 & 代理 / 中转入口"))
                 .child(div().w(relative(0.21)).child("海外统一落地"))
                 .child(div().w(relative(0.24)).child("目标服务（点击聚焦）")),
         )
@@ -2174,7 +2215,76 @@ pub fn route_flow_topology_chart(
     root
 }
 
+fn geo_distinct(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() >= 1.8 || (a.1 - b.1).abs() >= 1.8
+}
+
+/// Extract ordered, deduplicated intermediate public router cities from MTR hops for map plotting.
+/// Filters out private/Fake-IP hops and routers colocated with `start`, `end`, or an earlier waypoint.
+pub(crate) fn extract_map_waypoints(
+    hops: &[RouteHop],
+    start: (f64, f64),
+    end: Option<(f64, f64)>,
+) -> Vec<(String, f64, f64, Option<f64>)> {
+    let mut out: Vec<(String, f64, f64, Option<f64>)> = Vec::new();
+    for h in hops {
+        if h.is_private || h.is_fake_ip {
+            continue;
+        }
+        let (Some(la), Some(lo)) = (h.lat, h.lon) else {
+            continue;
+        };
+        if !la.is_finite() || !lo.is_finite() {
+            continue;
+        }
+        let pt = (la, lo);
+        if !geo_distinct(pt, start) {
+            continue;
+        }
+        if let Some(ep) = end
+            && !geo_distinct(pt, ep)
+        {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|(_, ola, olo, _)| !geo_distinct(pt, (*ola, *olo)))
+        {
+            continue;
+        }
+        let label = match (h.city.as_deref(), h.country.as_deref()) {
+            (Some(c), Some(cc)) if !c.is_empty() && cc != "CN" => format!("{c} ({cc})"),
+            (Some(c), _) if !c.is_empty() => c.to_string(),
+            (None, Some(cc)) if !cc.is_empty() => cc.to_string(),
+            _ => continue,
+        };
+        out.push((label, la, lo, h.rtt_ms));
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    out
+}
+
+fn waypoint_pill(text: impl Into<SharedString>, accent: Hsla, mono: SharedString) -> gpui_kit::Div {
+    div()
+        .px(px(5.5))
+        .py(px(1.5))
+        .rounded_full()
+        .bg(rgb(0x0A101B))
+        .border_1()
+        .border_color(accent.opacity(0.50))
+        .font_family(mono)
+        .text_size(px(9.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(accent)
+        .whitespace_nowrap()
+        .child(text.into())
+}
+
 /// Luolei-inspired Pacific-centered dot-matrix global arc map ("全球链路一览").
+/// Plots real MTR intermediate city hops, detected proxy entry/relay city, egress hub,
+/// and trans-Pacific arcs to all target services.
 pub fn route_global_map_chart(
     report: &RouteTopologyReport,
     selected: Option<&str>,
@@ -2183,15 +2293,80 @@ pub fn route_global_map_chart(
     let dark_bg: Hsla = rgb(0x070B12).into();
     let dark_border: Hsla = rgb(0x1B2433).into();
     let teal: Hsla = rgb(0x2DD4BF).into();
+    let amber: Hsla = rgb(0xF5B454).into();
+    let indigo: Hsla = rgb(0x8B9CFF).into();
 
-    let local_pt = match (report.local_geo.lat, report.local_geo.lon) {
-        (Some(la), Some(lo)) => project_pacific(la, lo),
-        _ => project_pacific(31.23, 121.47),
+    let local_latlon = match (report.local_geo.lat, report.local_geo.lon) {
+        (Some(la), Some(lo)) => (la, lo),
+        _ => (31.23, 121.47),
     };
-    let egress_pt = match (report.egress_geo.lat, report.egress_geo.lon) {
-        (Some(la), Some(lo)) => Some(project_pacific(la, lo)),
+    let local_pt = project_pacific(local_latlon.0, local_latlon.1);
+
+    let egress_latlon = match (report.egress_geo.lat, report.egress_geo.lon) {
+        (Some(la), Some(lo)) => Some((la, lo)),
         _ => None,
     };
+    let egress_pt = egress_latlon.map(|(la, lo)| project_pacific(la, lo));
+
+    // Check if we detected a geographically distinct proxy entry / transit relay city
+    let proxy_entry_node: Option<((f32, f32), (f64, f64), String)> = report
+        .proxy_entry_geo
+        .as_ref()
+        .and_then(|g| g.lat.zip(g.lon).map(|(la, lo)| (g, (la, lo))))
+        .filter(|(_, ll)| {
+            geo_distinct(*ll, local_latlon) && egress_latlon.is_none_or(|el| geo_distinct(*ll, el))
+        })
+        .map(|(g, ll)| {
+            let city = g
+                .city
+                .as_deref()
+                .or(g.country.as_deref())
+                .unwrap_or("中转入口");
+            let lbl = match report.proxy_entry_rtt_ms {
+                Some(ms) => format!("中转 · {city} ({ms:.0}ms)"),
+                None => format!("中转 · {city}"),
+            };
+            (project_pacific(ll.0, ll.1), ll, lbl)
+        });
+
+    // Extract real MTR intermediate backbone cities (prefer focused service's trace if richer, else underlay)
+    let end_anchor = proxy_entry_node
+        .as_ref()
+        .map(|(_, ll, _)| *ll)
+        .or(egress_latlon);
+    let focused_hops = selected
+        .and_then(|id| report.services.iter().find(|s| s.id == id))
+        .map(|s| s.hops.as_slice())
+        .filter(|h| !h.is_empty());
+    let mut raw_waypoints = focused_hops
+        .map(|h| extract_map_waypoints(h, local_latlon, end_anchor))
+        .unwrap_or_default();
+    if raw_waypoints.is_empty() {
+        raw_waypoints = extract_map_waypoints(&report.underlay_hops, local_latlon, end_anchor);
+    }
+    // Also filter any waypoint colocated with egress_latlon so we don't duplicate the landing hub
+    if let Some(el) = egress_latlon {
+        raw_waypoints.retain(|(_, la, lo, _)| geo_distinct((*la, *lo), el));
+    }
+
+    #[derive(Clone)]
+    struct MapWaypoint {
+        pt: (f32, f32),
+        label: String,
+    }
+    let waypoints: Vec<MapWaypoint> = raw_waypoints
+        .into_iter()
+        .map(|(city, la, lo, rtt)| {
+            let label = match rtt {
+                Some(ms) => format!("{city} {ms:.0}ms"),
+                None => city,
+            };
+            MapWaypoint {
+                pt: project_pacific(la, lo),
+                label,
+            }
+        })
+        .collect();
 
     #[derive(Clone)]
     struct MapServiceArc {
@@ -2240,7 +2415,17 @@ pub fn route_global_map_chart(
         }
     }
 
+    let waypoint_count = waypoints.len();
+    let has_entry_relay = proxy_entry_node.is_some();
+    let chain_segments = waypoint_count
+        + usize::from(has_entry_relay)
+        + usize::from(egress_pt.is_some())
+        + usize::from(!service_arcs.is_empty());
+
+    let waypoints_for_canvas: Vec<(f32, f32)> = waypoints.iter().map(|w| w.pt).collect();
+    let entry_pt_for_canvas: Option<(f32, f32)> = proxy_entry_node.as_ref().map(|(pt, _, _)| *pt);
     let arcs_for_canvas = service_arcs.clone();
+
     let map_canvas = canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx: &mut App| {
@@ -2313,11 +2498,31 @@ pub fn route_global_map_chart(
             let p_local = to_xy(local_pt);
             let p_hub = egress_pt.map(to_xy).unwrap_or(p_local);
 
-            // 3) Local -> Egress arc
+            // 3) Multi-hop underlay chain: Local -> MTR intermediate cities -> Proxy entry -> Egress
+            let mut cursor = p_local;
+            for &wp in &waypoints_for_canvas {
+                let p_wp = to_xy(wp);
+                if (cursor.0 - p_wp.0).abs() > 4.0 || (cursor.1 - p_wp.1).abs() > 4.0 {
+                    paint_map_arc(window, cursor, p_wp, 10.0, indigo, true);
+                }
+                cursor = p_wp;
+            }
+            if let Some(ep) = entry_pt_for_canvas {
+                let p_entry = to_xy(ep);
+                if (cursor.0 - p_entry.0).abs() > 4.0 || (cursor.1 - p_entry.1).abs() > 4.0 {
+                    paint_map_arc(window, cursor, p_entry, 12.0, amber, true);
+                }
+                cursor = p_entry;
+            }
             if egress_pt.is_some()
-                && ((p_local.0 - p_hub.0).abs() > 5.0 || (p_local.1 - p_hub.1).abs() > 5.0)
+                && ((cursor.0 - p_hub.0).abs() > 4.0 || (cursor.1 - p_hub.1).abs() > 4.0)
             {
-                paint_map_arc(window, p_local, p_hub, 14.0, teal, true);
+                let arc_col = if entry_pt_for_canvas.is_some() {
+                    amber
+                } else {
+                    teal
+                };
+                paint_map_arc(window, cursor, p_hub, 14.0, arc_col, true);
             }
 
             // 4) Egress -> Destination Service arcs
@@ -2328,7 +2533,15 @@ pub fn route_global_map_chart(
                 paint_map_node(window, p_dst.0, p_dst.1, arc.color, false);
             }
 
-            // 5) Draw local & hub nodes on top
+            // 5) Draw intermediate MTR nodes, proxy entry relay, local & egress hub on top
+            for &wp in &waypoints_for_canvas {
+                let p_wp = to_xy(wp);
+                paint_map_node(window, p_wp.0, p_wp.1, indigo, false);
+            }
+            if let Some(ep) = entry_pt_for_canvas {
+                let p_entry = to_xy(ep);
+                paint_map_node(window, p_entry.0, p_entry.1, amber, true);
+            }
             paint_map_node(window, p_local.0, p_local.1, rgb(0xF472B6).into(), false);
             if egress_pt.is_some() {
                 paint_map_node(window, p_hub.0, p_hub.1, teal, true);
@@ -2348,6 +2561,11 @@ pub fn route_global_map_chart(
         _ => "等待探测出口".to_string(),
     };
 
+    let mut placed_labels: Vec<(f32, f32)> = Vec::new();
+    let local_lx = (local_pt.0 - 0.14).clamp(0.02, 0.72);
+    let local_ly = (local_pt.1 - 0.12).clamp(0.04, 0.74);
+    placed_labels.push((local_lx, local_ly));
+
     let mut container = div()
         .relative()
         .w_full()
@@ -2362,8 +2580,8 @@ pub fn route_global_map_chart(
         .child(
             div()
                 .absolute()
-                .left(relative((local_pt.0 - 0.14).clamp(0.02, 0.72)))
-                .top(relative((local_pt.1 - 0.11).clamp(0.04, 0.76)))
+                .left(relative(local_lx))
+                .top(relative(local_ly))
                 .child(latency_pill(
                     local_label,
                     rgb(0xF472B6).into(),
@@ -2372,17 +2590,71 @@ pub fn route_global_map_chart(
         );
 
     if let Some(ep) = egress_pt {
+        let ex = (ep.0 + 0.01).clamp(0.02, 0.76);
+        let ey = (ep.1 + 0.05).clamp(0.10, 0.74);
+        placed_labels.push((ex, ey));
         container = container.child(
             div()
                 .absolute()
-                .left(relative((ep.0 - 0.02).clamp(0.02, 0.76)))
-                .top(relative((ep.1 + 0.06).clamp(0.10, 0.76)))
+                .left(relative(ex))
+                .top(relative(ey))
                 .child(latency_pill(egress_label, teal, mono.clone())),
         );
     }
 
+    // Proxy entry / transit relay highlight pill
+    if let Some((pt, _, lbl)) = proxy_entry_node {
+        let mut rx = (pt.0 - 0.17).clamp(0.02, 0.72);
+        let mut ry = (pt.1 + 0.03).clamp(0.08, 0.74);
+        for &(px_old, py_old) in &placed_labels {
+            if (rx - px_old).abs() < 0.16 && (ry - py_old).abs() < 0.10 {
+                ry = (py_old + 0.105).min(0.76);
+                rx = (rx - 0.04).max(0.02);
+            }
+        }
+        placed_labels.push((rx, ry));
+        container = container.child(
+            div()
+                .absolute()
+                .left(relative(rx))
+                .top(relative(ry))
+                .child(latency_pill(lbl, amber, mono.clone())),
+        );
+    }
+
+    // Compact pills for up to 3 discovered MTR intermediate backbone cities (with collision avoidance)
+    for wp in waypoints.iter().take(3) {
+        let candidates = [
+            (
+                (wp.pt.0 - 0.12).clamp(0.02, 0.78),
+                (wp.pt.1 - 0.07).clamp(0.04, 0.76),
+            ),
+            (
+                (wp.pt.0 + 0.02).clamp(0.02, 0.78),
+                (wp.pt.1 - 0.07).clamp(0.04, 0.76),
+            ),
+            (
+                (wp.pt.0 - 0.12).clamp(0.02, 0.78),
+                (wp.pt.1 + 0.05).clamp(0.08, 0.76),
+            ),
+        ];
+        if let Some((wx, wy)) = candidates.into_iter().find(|&(cx, cy)| {
+            placed_labels
+                .iter()
+                .all(|&(ox, oy)| (cx - ox).abs() >= 0.13 || (cy - oy).abs() >= 0.085)
+        }) {
+            placed_labels.push((wx, wy));
+            container = container.child(
+                div()
+                    .absolute()
+                    .left(relative(wx))
+                    .top(relative(wy))
+                    .child(waypoint_pill(wp.label.clone(), indigo, mono.clone())),
+            );
+        }
+    }
+
     // Place crisp staggered destination node badges directly on the Pacific map!
-    let mut placed_y: Vec<(f32, f32)> = Vec::new();
     for arc in &service_arcs {
         if !arc.active {
             continue;
@@ -2390,12 +2662,12 @@ pub fn route_global_map_chart(
         let lx = (arc.pt.0 - 0.04).clamp(0.48, 0.78);
         let mut ly = (arc.pt.1 - 0.08).clamp(0.05, 0.72);
         // Prevent vertical label collisions when multiple services land in US West
-        for &(px_old, py_old) in &placed_y {
+        for &(px_old, py_old) in &placed_labels {
             if (lx - px_old).abs() < 0.18 && (ly - py_old).abs() < 0.10 {
                 ly = (py_old + 0.105).min(0.74);
             }
         }
-        placed_y.push((lx, ly));
+        placed_labels.push((lx, ly));
         container = container.child(div().absolute().left(relative(lx)).top(relative(ly)).child(
             latency_pill(
                 format!("{} · {}", arc.short_name, arc.city_tag),
@@ -2419,12 +2691,24 @@ pub fn route_global_map_chart(
     for arc in service_arcs {
         svc_strip = svc_strip.child(latency_pill(arc.label, arc.color, mono.clone()));
     }
+    let map_caption = if waypoint_count > 0 || has_entry_relay {
+        format!(
+            "太平洋视角 · 实测 {chain_segments} 段地理多跳链路{}",
+            if has_entry_relay {
+                "（含中转入口）"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "太平洋视角 · 实测本地/落地/源站地理链路".to_string()
+    };
     bottom_pills = bottom_pills.child(svc_strip).child(
         div()
             .text_size(px(10.5))
             .text_color(rgb(0x7D8CA2))
             .whitespace_nowrap()
-            .child("太平洋视角 · 实测本地/落地/源站地理链路"),
+            .child(map_caption),
     );
 
     container.child(bottom_pills)

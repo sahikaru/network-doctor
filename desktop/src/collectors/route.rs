@@ -361,6 +361,8 @@ pub(crate) fn parse_mtr_report(raw: &str) -> Vec<RouteHop> {
             stdev_ms,
             city: None,
             country: None,
+            lat: None,
+            lon: None,
             asn: None,
             carrier_tag: carrier_tag.map(str::to_string),
             is_private,
@@ -537,6 +539,8 @@ pub(crate) fn parse_traceroute_output(raw: &str) -> Vec<RouteHop> {
             stdev_ms,
             city: None,
             country: None,
+            lat: None,
+            lon: None,
             asn: None,
             carrier_tag: carrier_tag.map(str::to_string),
             is_private,
@@ -1008,6 +1012,8 @@ fn run_native_mtr(target: &str, bypass_iface: Option<&str>) -> Option<(Vec<Route
             stdev_ms,
             city: None,
             country: None,
+            lat: None,
+            lon: None,
             asn: None,
             carrier_tag: carrier_tag.map(str::to_string),
             is_private,
@@ -1354,8 +1360,212 @@ fn enrich_hops(hops: &mut [RouteHop], geo_map: &HashMap<String, GeoPoint>) {
         {
             h.city = g.city.clone();
             h.country = g.country.clone();
+            h.lat = g.lat;
+            h.lon = g.lon;
             h.asn = g.asn.clone().or_else(|| g.isp.clone());
         }
+    }
+}
+
+fn extract_proxy_port(proxy_url: Option<&str>) -> Option<u16> {
+    let raw = proxy_url?;
+    let trimmed = raw
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_start_matches("socks5://")
+        .trim_start_matches("socks5h://");
+    let host_port = trimmed.split('/').next()?;
+    let (_, port_str) = host_port.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
+}
+
+fn is_public_routable_v4(ip_str: &str) -> bool {
+    let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let (is_priv, is_fake, _) = classify_hop_ip(ip_str);
+    !is_priv && !is_fake && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()
+}
+
+/// Parse macOS `netstat -anv -p tcp` output to discover the active proxy client's primary
+/// outbound relay/entry server IPv4 (100% unprivileged, zero sudo, zero config file parsing).
+#[allow(dead_code)]
+pub(crate) fn parse_macos_netstat_proxy_entry(
+    netstat_tcp: &str,
+    proxy_port: Option<u16>,
+) -> Option<String> {
+    let mut watch_ports: HashSet<u16> = [
+        7890, 7891, 7897, 7898, 6152, 6153, 1080, 1087, 2080, 10808, 10809,
+    ]
+    .into_iter()
+    .collect();
+    if let Some(p) = proxy_port {
+        watch_ports.insert(p);
+    }
+
+    // Pass 1: find PIDs owning proxy LISTEN sockets
+    let mut proxy_pids: HashSet<&str> = HashSet::new();
+    for line in netstat_tcp.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 11
+            && matches!(cols[0], "tcp4" | "tcp46" | "tcp6")
+            && cols[5] == "LISTEN"
+            && let Some(port_s) = cols[3].rsplit('.').next()
+            && let Ok(port) = port_s.parse::<u16>()
+            && watch_ports.contains(&port)
+        {
+            proxy_pids.insert(cols[10]);
+        }
+    }
+    if proxy_pids.is_empty() {
+        return None;
+    }
+
+    // Pass 2: rank ESTABLISHED public remote IPv4s owned by the proxy core by traffic + tunnel port weight
+    let mut scores: HashMap<String, u64> = HashMap::new();
+    for line in netstat_tcp.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 11
+            && cols[0] == "tcp4"
+            && cols[5] == "ESTABLISHED"
+            && proxy_pids.contains(cols[10])
+        {
+            let parts: Vec<&str> = cols[4].split('.').collect();
+            if parts.len() != 5 {
+                continue;
+            }
+            let ip_s = format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]);
+            let port = parts[4].parse::<u16>().unwrap_or(0);
+            if port == 53 || port == 80 || !is_public_routable_v4(&ip_s) {
+                continue;
+            }
+            let rx = cols[6].parse::<u64>().unwrap_or(0);
+            let tx = cols[7].parse::<u64>().unwrap_or(0);
+            let base = rx.saturating_add(tx).saturating_add(4096);
+            // Non-443 custom relay ports are very likely the encrypted proxy tunnel endpoint
+            let weighted = if port != 443 {
+                base.saturating_mul(3)
+            } else {
+                base
+            };
+            *scores.entry(ip_s).or_insert(0) += weighted;
+        }
+    }
+
+    scores
+        .into_iter()
+        .max_by_key(|(_, score)| *score)
+        .map(|(ip, _)| ip)
+}
+
+/// Parse Windows `netstat -ano` + `tasklist /FO CSV /NH` to discover active proxy entry server IPv4.
+#[allow(dead_code)]
+pub(crate) fn parse_windows_netstat_proxy_entry(
+    netstat_raw: &str,
+    tasklist_raw: &str,
+    proxy_port: Option<u16>,
+) -> Option<String> {
+    let mut proxy_pids: HashSet<String> = HashSet::new();
+    for line in tasklist_raw.lines() {
+        let fields: Vec<&str> = line
+            .split(',')
+            .map(|f| f.trim().trim_matches('"'))
+            .collect();
+        if fields.len() >= 2 {
+            let name_lower = fields[0].to_ascii_lowercase();
+            if name_lower.contains("mihomo")
+                || name_lower.contains("clash")
+                || name_lower.contains("sing-box")
+                || name_lower.contains("xray")
+                || name_lower.contains("v2ray")
+                || name_lower.contains("flclash")
+            {
+                proxy_pids.insert(fields[1].to_string());
+            }
+        }
+    }
+
+    let mut watch_ports: HashSet<u16> =
+        [7890, 7897, 7898, 1080, 10808, 10809].into_iter().collect();
+    if let Some(p) = proxy_port {
+        watch_ports.insert(p);
+    }
+    for line in netstat_raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5
+            && cols[0].eq_ignore_ascii_case("TCP")
+            && cols[3].eq_ignore_ascii_case("LISTENING")
+            && let Some((_, port_s)) = cols[1].rsplit_once(':')
+            && let Ok(port) = port_s.parse::<u16>()
+            && watch_ports.contains(&port)
+        {
+            proxy_pids.insert(cols[4].to_string());
+        }
+    }
+    if proxy_pids.is_empty() {
+        return None;
+    }
+
+    let mut scores: HashMap<String, u64> = HashMap::new();
+    for line in netstat_raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5
+            && cols[0].eq_ignore_ascii_case("TCP")
+            && cols[3].eq_ignore_ascii_case("ESTABLISHED")
+            && proxy_pids.contains(cols[4])
+            && let Some((ip_s, port_s)) = cols[2].rsplit_once(':')
+        {
+            let port = port_s.parse::<u16>().unwrap_or(0);
+            if port == 53 || port == 80 || !is_public_routable_v4(ip_s) {
+                continue;
+            }
+            let weight = if port != 443 { 3u64 } else { 1u64 };
+            *scores.entry(ip_s.to_string()).or_insert(0) += weight;
+        }
+    }
+
+    scores
+        .into_iter()
+        .max_by_key(|(_, score)| *score)
+        .map(|(ip, _)| ip)
+}
+
+fn detect_proxy_entry_ip(proxy_url: Option<&str>) -> Option<String> {
+    let port = extract_proxy_port(proxy_url);
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/sbin/netstat")
+            .args(["-anv", "-p", "tcp"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_macos_netstat_proxy_entry(&text, port)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ns = Command::new("netstat")
+            .args(["-ano"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let tl = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        parse_windows_netstat_proxy_entry(
+            &String::from_utf8_lossy(&ns.stdout),
+            &String::from_utf8_lossy(&tl.stdout),
+            port,
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = port;
+        None
     }
 }
 
@@ -1530,6 +1740,8 @@ fn probe_single_target(
                 stdev_ms: Some(0.0),
                 city: Some("本机虚拟网卡".to_string()),
                 country: None,
+                lat: None,
+                lon: None,
                 asn: Some(
                     tun_iface
                         .map(|t| format!("Clash/Mihomo TUN ({t})"))
@@ -1693,10 +1905,20 @@ pub fn collect_route_topology(
     let proxy_url = active_proxy_url(proxy);
     let tun_iface = proxy.tun_interfaces.first().map(String::as_str);
 
-    // Phase 1: Parallel egress GeoIP, domestic local direct GeoIP, Google GL, and physical underlay MTR trace
+    // Detect active proxy entry/relay server IP locally (100% unprivileged, zero sudo)
+    let proxy_entry_ip = if tun_iface.is_some() || proxy_url.is_some() {
+        detect_proxy_entry_ip(proxy_url.as_deref())
+    } else {
+        None
+    };
+
+    // Phase 1: Parallel egress GeoIP, domestic local direct GeoIP, Google GL, and physical MTR trace
+    // When a proxy entry/relay IP is detected, trace directly to THAT entry server over physical `en0`
+    // so we reveal every real domestic/cross-border backbone hop leading into the proxy tunnel!
     let (egress_geo, domestic_geo, direct_geo, google_gl, (mut underlay_hops, trace_engine)) =
         std::thread::scope(|s| {
             let p_ref = proxy_url.as_deref();
+            let entry_ref = proxy_entry_ip.as_deref();
             let h_egress = s.spawn(move || fetch_geo_point(p_ref));
             let h_domestic = s.spawn(fetch_domestic_local_geo);
             let h_direct = s.spawn(move || {
@@ -1707,13 +1929,13 @@ pub fn collect_route_topology(
                 }
             });
             let h_gl = s.spawn(move || probe_google_geo_location(p_ref).0);
-            // Trace to 1.1.1.1 over physical interface (bypassing Clash utun) to expose real ISP & international border hops!
             let bypass = if tun_iface.is_some() {
                 phys_iface
             } else {
                 None
             };
-            let h_trace = s.spawn(move || run_mtr_or_trace("1.1.1.1", bypass));
+            let trace_dest = entry_ref.unwrap_or("1.1.1.1");
+            let h_trace = s.spawn(move || run_mtr_or_trace(trace_dest, bypass));
 
             (
                 h_egress.join().unwrap_or_default(),
@@ -1773,8 +1995,11 @@ pub fn collect_route_topology(
         service_real_ips.push(rip);
     }
 
-    // Phase 3: Batch-enrich all discovered public hop IPs + custom target real IPs in one fast request
+    // Phase 3: Batch-enrich proxy entry IP + all discovered public hop IPs + custom target real IPs
     let mut hop_ips = Vec::new();
+    if let Some(ref eip) = proxy_entry_ip {
+        hop_ips.push(eip.clone());
+    }
     for h in &underlay_hops {
         if let Some(ref ip) = h.ip {
             hop_ips.push(ip.clone());
@@ -1841,10 +2066,65 @@ pub fn collect_route_topology(
     let backbone_tag =
         summarize_backbone_tag(&all_hops_for_tag, tun_iface.is_some(), proxy_url.is_some());
 
+    // Build proxy_entry_geo & transit_mode (distinguishing domestic/transit relay vs direct overseas node)
+    let proxy_entry_geo = proxy_entry_ip.as_ref().map(|eip| {
+        if let Some(g) = geo_map.get(eip) {
+            g.clone()
+        } else {
+            GeoPoint {
+                ip: Some(eip.clone()),
+                ..GeoPoint::default()
+            }
+        }
+    });
+
+    let proxy_entry_rtt_ms = proxy_entry_ip.as_deref().and_then(|eip| {
+        underlay_hops
+            .iter()
+            .rev()
+            .find(|h| h.ip.as_deref() == Some(eip))
+            .and_then(|h| h.rtt_ms)
+            .or_else(|| {
+                underlay_hops
+                    .iter()
+                    .rev()
+                    .find_map(|h| if h.ip.is_some() { h.rtt_ms } else { None })
+            })
+    });
+
+    let transit_mode = match (&proxy_entry_geo, &egress_geo.ip) {
+        (Some(entry), Some(eg_ip)) if entry.ip.as_deref() != Some(eg_ip.as_str()) => {
+            let e_city = entry
+                .city
+                .as_deref()
+                .or(entry.country.as_deref())
+                .unwrap_or("中转入口");
+            let g_city = egress_geo
+                .city
+                .as_deref()
+                .or(egress_geo.country.as_deref())
+                .unwrap_or("海外落地");
+            format!("中转专线 ({e_city} → {g_city})")
+        }
+        (Some(_), _) => {
+            let g_city = egress_geo
+                .city
+                .as_deref()
+                .or(egress_geo.country.as_deref())
+                .unwrap_or("海外节点");
+            format!("直连海外节点 ({g_city})")
+        }
+        (None, _) if tun_iface.is_some() || proxy_url.is_some() => "代理隧道模式".to_string(),
+        (None, _) => "公网直连".to_string(),
+    };
+
     RouteTopologyReport {
         running: false,
         last_run: Some(Local::now()),
         local_geo,
+        proxy_entry_geo,
+        proxy_entry_rtt_ms,
+        transit_mode,
         egress_geo,
         proxy_mode,
         backbone_tag,

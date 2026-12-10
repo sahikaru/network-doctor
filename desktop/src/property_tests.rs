@@ -15,8 +15,8 @@ use crate::collectors::probe::{
 };
 use crate::collectors::route::{
     classify_hop_ip, cn_city_coords, compute_mtr_hop_stats, extract_iata_from_pop, iata_pop_geo,
-    parse_icmp_mtr_reply, parse_ipip_local_geo, parse_mtr_report, parse_traceroute_output,
-    summarize_backbone_tag,
+    parse_icmp_mtr_reply, parse_ipip_local_geo, parse_macos_netstat_proxy_entry, parse_mtr_report,
+    parse_traceroute_output, parse_windows_netstat_proxy_entry, summarize_backbone_tag,
 };
 use crate::collectors::system::{
     is_tun_interface, normalize_mac, parse_macos_tun_interfaces, parse_windows_dns_servers,
@@ -30,11 +30,11 @@ use crate::diagnostics::{
     compute_ping_stats, count_co_channel_neighbors, evaluate_diagnostics, recommend_5g_channel,
 };
 use crate::model::{
-    APP_VERSION, BlameOwner, NearbyAp, PingSample, PingStats, ProxyAudit, RouterInfo, Severity,
-    TelemetryState, WifiBand, WifiStatus, app_about_summary, app_version_tag,
+    APP_VERSION, BlameOwner, NearbyAp, PingSample, PingStats, ProxyAudit, RouteHop, RouterInfo,
+    Severity, TelemetryState, WifiBand, WifiStatus, app_about_summary, app_version_tag,
 };
 use crate::storage::resolve_data_dir_with;
-use crate::ui::charts::project_pacific;
+use crate::ui::charts::{extract_map_waypoints, project_pacific};
 use crate::web_server::parse_request_line;
 
 struct Rng(u64);
@@ -846,6 +846,71 @@ HOST: macbook                     Loss%   Snt   Last   Avg  Best  Wrst StDev
     assert_eq!(worst, Some(30.0));
     assert!(stdev.unwrap() > 8.0 && stdev.unwrap() < 8.3);
 
+    // 8) Unprivileged proxy entry/relay IP detection (macOS netstat -anv & Windows netstat -ano)
+    let mac_netstat = "\
+Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat    pid   epid state  options
+tcp4       0      0  127.0.0.1.7890         *.*                    LISTEN                 0            0  131072  131072  67928      0 00100 00000006
+tcp4       0      0  192.168.1.10.50112     198.18.0.15.443        ESTABLISHED       102400        12000  131072  131072  67928      0 00182 00000008
+tcp4       0      0  192.168.1.10.50113     119.29.29.29.443       ESTABLISHED       102400        12000  131072  131072  67928      0 00182 00000008
+tcp4       0      0  192.168.1.10.50114     120.220.45.88.24432    ESTABLISHED     21800000      4200000  131072  131072  67928      0 00182 00000008
+tcp4       0      0  192.168.1.10.50115     10.0.0.1.443           ESTABLISHED     99999999      9999999  131072  131072  67928      0 00182 00000008
+tcp4       0      0  192.168.1.10.50116     1.1.1.1.80             ESTABLISHED     99999999      9999999  131072  131072  67928      0 00182 00000008
+";
+    assert_eq!(
+        parse_macos_netstat_proxy_entry(mac_netstat, Some(7890)).as_deref(),
+        Some("120.220.45.88")
+    );
+
+    let win_tasklist = r#""verge-mihomo.exe","4812","Services","0","52,400 K""#;
+    let win_netstat = "\
+  TCP    127.0.0.1:7897         0.0.0.0:0              LISTENING       4812
+  TCP    192.168.1.10:52001     198.18.0.22:443        ESTABLISHED     4812
+  TCP    192.168.1.10:52002     120.220.45.88:24432    ESTABLISHED     4812
+  TCP    192.168.1.10:52003     120.220.45.88:24432    ESTABLISHED     4812
+  TCP    192.168.1.10:52004     8.8.8.8:443            ESTABLISHED     4812
+";
+    assert_eq!(
+        parse_windows_netstat_proxy_entry(win_netstat, win_tasklist, Some(7897)).as_deref(),
+        Some("120.220.45.88")
+    );
+
+    // 9) Multi-hop map waypoint deduplication & ordering invariants
+    let mk_hop =
+        |hop: u8, city: &str, cc: &str, la: f64, lo: f64, rtt: f64, priv_ip: bool| RouteHop {
+            hop,
+            ip: Some(format!("203.0.113.{hop}")),
+            rtt_ms: Some(rtt),
+            loss_pct: Some(0.0),
+            sent: 4,
+            last_ms: Some(rtt),
+            best_ms: Some(rtt),
+            worst_ms: Some(rtt),
+            stdev_ms: Some(0.0),
+            city: Some(city.to_string()),
+            country: Some(cc.to_string()),
+            lat: Some(la),
+            lon: Some(lo),
+            asn: None,
+            carrier_tag: None,
+            is_private: priv_ip,
+            is_fake_ip: false,
+        };
+    let sample_hops = vec![
+        mk_hop(1, "局域网", "CN", 39.90, 116.41, 1.0, true), // private -> skipped
+        mk_hop(2, "北京", "CN", 39.91, 116.40, 4.0, false),  // colocated with start -> skipped
+        mk_hop(3, "济南", "CN", 36.65, 117.12, 12.0, false), // distinct -> kept (#1)
+        mk_hop(4, "济南", "CN", 36.70, 117.15, 13.0, false), // duplicate city -> skipped
+        mk_hop(5, "上海", "CN", 31.23, 121.47, 22.0, false), // distinct -> kept (#2)
+        mk_hop(6, "广州", "CN", 23.13, 113.26, 35.0, false), // distinct -> kept (#3)
+        mk_hop(7, "台北", "TW", 25.03, 121.56, 48.0, false), // colocated with end -> skipped
+    ];
+    let wps = extract_map_waypoints(&sample_hops, (39.90, 116.41), Some((25.03, 121.56)));
+    assert_eq!(wps.len(), 3);
+    assert_eq!(wps[0].0, "济南");
+    assert_eq!(wps[1].0, "上海");
+    assert_eq!(wps[2].0, "广州");
+
     for _ in 0..500 {
         let lat = -90.0 + (rng.gen_range_usize(1800) as f64) / 10.0;
         let lon = -180.0 + (rng.gen_range_usize(3600) as f64) / 10.0;
@@ -856,5 +921,7 @@ HOST: macbook                     Loss%   Snt   Last   Avg  Best  Wrst StDev
         let _ = parse_mtr_report(&noise);
         let _ = parse_ipip_local_geo(&noise);
         let _ = parse_icmp_mtr_reply(noise.as_bytes(), (rng.next_u64() & 0xFFFF) as u16);
+        let _ = parse_macos_netstat_proxy_entry(&noise, Some(7890));
+        let _ = parse_windows_netstat_proxy_entry(&noise, &noise, Some(7890));
     }
 }
