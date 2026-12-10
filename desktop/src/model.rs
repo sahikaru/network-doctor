@@ -435,9 +435,13 @@ pub struct RouteHop {
     #[serde(default)]
     pub sent: u8,
     #[serde(default)]
+    pub last_ms: Option<f64>,
+    #[serde(default)]
     pub best_ms: Option<f64>,
     #[serde(default)]
     pub worst_ms: Option<f64>,
+    #[serde(default)]
+    pub stdev_ms: Option<f64>,
     pub city: Option<String>,
     pub country: Option<String>,
     pub asn: Option<String>,

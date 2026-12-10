@@ -14,8 +14,9 @@ use crate::collectors::probe::{
     is_google_sorry_location, is_location_not_supported_error, parse_ping_rtt_ms,
 };
 use crate::collectors::route::{
-    classify_hop_ip, cn_city_coords, extract_iata_from_pop, iata_pop_geo, parse_ipip_local_geo,
-    parse_mtr_report, parse_traceroute_output, summarize_backbone_tag,
+    classify_hop_ip, cn_city_coords, compute_mtr_hop_stats, extract_iata_from_pop, iata_pop_geo,
+    parse_icmp_mtr_reply, parse_ipip_local_geo, parse_mtr_report, parse_traceroute_output,
+    summarize_backbone_tag,
 };
 use crate::collectors::system::{
     is_tun_interface, normalize_mac, parse_macos_tun_interfaces, parse_windows_dns_servers,
@@ -816,6 +817,35 @@ HOST: macbook                     Loss%   Snt   Last   Avg  Best  Wrst StDev
     assert!(hk_x < nrt_x && nrt_x < sjc_x);
     assert!((0.0..=1.0).contains(&hk_y) && (0.0..=1.0).contains(&sjc_y));
 
+    // 7) Native ICMP MTR reply parser (Echo Reply Type 0 & Time Exceeded Type 11) + stats invariants
+    // Construct valid macOS-style IPv4(20) + ICMP Echo Reply(8) with seq=0x0407
+    let mut echo_reply = vec![0u8; 28];
+    echo_reply[0] = 0x45; // IPv4, IHL=20
+    echo_reply[20] = 0; // Type 0 Echo Reply
+    echo_reply[21] = 0; // Code 0
+    echo_reply[26..28].copy_from_slice(&0x0407u16.to_be_bytes());
+    assert_eq!(parse_icmp_mtr_reply(&echo_reply, 0x0407), Some(true));
+    assert_eq!(parse_icmp_mtr_reply(&echo_reply, 0x0408), None);
+
+    // Construct valid IPv4(20) + ICMP Time Exceeded(8) + Quoted IPv4(20) + Quoted Echo Req(8)
+    let mut time_exceeded = vec![0u8; 56];
+    time_exceeded[0] = 0x45; // outer IPv4 IHL=20
+    time_exceeded[20] = 11; // Type 11 Time Exceeded
+    time_exceeded[28] = 0x45; // inner quoted IPv4 IHL=20
+    time_exceeded[48] = 8; // inner quoted Echo Request
+    time_exceeded[54..56].copy_from_slice(&0x1234u16.to_be_bytes());
+    assert_eq!(parse_icmp_mtr_reply(&time_exceeded, 0x1234), Some(false));
+    assert_eq!(parse_icmp_mtr_reply(&time_exceeded, 0x9999), None);
+
+    // MTR hop stats invariants: best <= avg <= worst, stdev >= 0, loss in [0, 100]
+    let (loss, last, avg, best, worst, stdev) = compute_mtr_hop_stats(&[10.0, 20.0, 30.0], 4);
+    assert_eq!(loss, Some(25.0));
+    assert_eq!(last, Some(30.0));
+    assert_eq!(avg, Some(20.0));
+    assert_eq!(best, Some(10.0));
+    assert_eq!(worst, Some(30.0));
+    assert!(stdev.unwrap() > 8.0 && stdev.unwrap() < 8.3);
+
     for _ in 0..500 {
         let lat = -90.0 + (rng.gen_range_usize(1800) as f64) / 10.0;
         let lon = -180.0 + (rng.gen_range_usize(3600) as f64) / 10.0;
@@ -825,5 +855,6 @@ HOST: macbook                     Loss%   Snt   Last   Avg  Best  Wrst StDev
         let _ = parse_traceroute_output(&noise);
         let _ = parse_mtr_report(&noise);
         let _ = parse_ipip_local_geo(&noise);
+        let _ = parse_icmp_mtr_reply(noise.as_bytes(), (rng.next_u64() & 0xFFFF) as u16);
     }
 }

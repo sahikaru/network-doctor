@@ -1,9 +1,12 @@
 //! End-to-end route topology collector for AI services and custom domains.
 //!
 //! Features:
-//! - MTR-grade hop-by-hop stats (`Loss%`, `Sent`, `Avg`, `Best`, `Worst`, up to 26 hops)
-//!   using `mtr -r` when permitted, or unprivileged ICMP multi-probe `traceroute -I -q 3`
-//!   (binding `-i <phys_iface>` on macOS to bypass Clash/Mihomo `utun` interception) / Windows `tracert -d`.
+//! - Built-in pure-Rust unprivileged concurrent MTR engine (zero external binaries,
+//!   zero Homebrew, zero sudo/root popups):
+//!   - macOS: `SOCK_DGRAM + IPPROTO_ICMP + IP_TTL + IP_BOUND_IF` (bypasses Clash/Mihomo `utun`)
+//!   - Windows: `iphlpapi.dll` `IcmpSendEcho` with `IP_OPTION_INFORMATION.ttl`
+//!   - Computes full MTR metrics (`Loss%`, `Snt`, `Last`, `Avg`, `Best`, `Wrst`, `StDev`) across
+//!     up to 28 hops concurrently in ~1.5–2.2 seconds.
 //! - Domestic China direct GeoIP (`myip.ipip.net/json`) so local city & ISP resolve accurately
 //!   even when Clash Verge TUN mode routes overseas GeoIP services through a proxy node.
 //! - Real UDP DNS A-record lookup fallback when Fake-IP (`198.18.0.0/15`) masks a target's real IP.
@@ -11,13 +14,18 @@
 //!   global CDN POP IATA + origin cluster coordinate mapping.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
-use std::path::Path;
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
 
+#[cfg(target_os = "macos")]
+use crate::collectors::probe::icmp_checksum;
 use crate::collectors::probe::{
     active_proxy_url, build_agent, country_label_zh, extract_cdn_pop,
     is_antigravity_restricted_country, is_google_sorry_location, is_location_not_supported_error,
@@ -26,6 +34,9 @@ use crate::collectors::probe::{
 use crate::model::{
     GeoPoint, ProxyAudit, RouteHop, RouteTarget, RouteTopologyReport, ServiceRouteSummary, Severity,
 };
+
+#[cfg(target_os = "macos")]
+static MTR_SEQ: AtomicU16 = AtomicU16::new(1000);
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -275,6 +286,7 @@ pub(crate) fn parse_ipip_local_geo(raw: &str) -> Option<GeoPoint> {
 
 /// Parse `mtr -r -n -w` report lines into MTR-grade `RouteHop` entries.
 /// Example line: `  3.|-- 59.43.187.22    0.0%     4   18.4  18.9  18.1  19.8   0.6`
+#[allow(dead_code)]
 pub(crate) fn parse_mtr_report(raw: &str) -> Vec<RouteHop> {
     let mut hops = Vec::new();
     for line in raw.lines() {
@@ -305,7 +317,12 @@ pub(crate) fn parse_mtr_report(raw: &str) -> Vec<RouteHop> {
             .ok()
             .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
         let sent = cols[2].parse::<u8>().unwrap_or(0);
-        // Columns: [0]=Host [1]=Loss% [2]=Snt [3]=Last [4]=Avg [5]=Best [6]=Wrst
+        // Columns: [0]=Host [1]=Loss% [2]=Snt [3]=Last [4]=Avg [5]=Best [6]=Wrst [7]=StDev
+        let last_ms = if ip.is_some() {
+            parse_positive_ms(cols[3])
+        } else {
+            None
+        };
         let avg_ms = if ip.is_some() {
             parse_positive_ms(cols[4])
         } else {
@@ -321,6 +338,11 @@ pub(crate) fn parse_mtr_report(raw: &str) -> Vec<RouteHop> {
         } else {
             None
         };
+        let stdev_ms = if ip.is_some() {
+            cols.get(7).and_then(|s| parse_positive_ms(s))
+        } else {
+            None
+        };
 
         let (is_private, is_fake_ip, carrier_tag) = ip
             .as_deref()
@@ -333,8 +355,10 @@ pub(crate) fn parse_mtr_report(raw: &str) -> Vec<RouteHop> {
             rtt_ms: avg_ms,
             loss_pct,
             sent,
+            last_ms,
             best_ms,
             worst_ms,
+            stdev_ms,
             city: None,
             country: None,
             asn: None,
@@ -344,6 +368,91 @@ pub(crate) fn parse_mtr_report(raw: &str) -> Vec<RouteHop> {
         });
     }
     trim_trailing_timeouts(hops)
+}
+
+/// Parse an ICMP reply received on an unprivileged `SOCK_DGRAM + IPPROTO_ICMP` socket.
+/// Returns:
+/// - `Some(true)` if an ICMP Echo Reply (`type=0, code=0`) matched `expected_seq` (destination reached)
+/// - `Some(false)` if an ICMP Time Exceeded (`type=11`) quoted our Echo Request with `expected_seq`
+/// - `None` if malformed or belonging to another probe/session.
+pub(crate) fn parse_icmp_mtr_reply(buf: &[u8], expected_seq: u16) -> Option<bool> {
+    let outer_ihl = if buf.len() >= 20 && (buf[0] >> 4) == 4 {
+        let ihl = ((buf[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || buf.len() < ihl + 8 {
+            return None;
+        }
+        ihl
+    } else {
+        0
+    };
+    if buf.len() < outer_ihl + 8 {
+        return None;
+    }
+    let icmp = &buf[outer_ihl..];
+    match icmp[0] {
+        // ICMP Echo Reply -> reached destination!
+        0 if icmp[1] == 0 => {
+            let reply_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+            (reply_seq == expected_seq).then_some(true)
+        }
+        // ICMP Time Exceeded -> intermediate router hop; verify quoted original ICMP Echo Request seq
+        11 => {
+            let inner = icmp.get(8..)?;
+            if inner.len() < 20 || (inner[0] >> 4) != 4 {
+                return None;
+            }
+            let inner_ihl = ((inner[0] & 0x0F) as usize) * 4;
+            if inner_ihl < 20 || inner.len() < inner_ihl + 8 {
+                return None;
+            }
+            let orig_icmp = &inner[inner_ihl..];
+            if orig_icmp[0] != 8 {
+                return None;
+            }
+            let orig_seq = u16::from_be_bytes([orig_icmp[6], orig_icmp[7]]);
+            (orig_seq == expected_seq).then_some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Compute MTR-standard hop statistics `(loss_pct, last_ms, avg_ms, best_ms, worst_ms, stdev_ms)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn compute_mtr_hop_stats(
+    rtts: &[f64],
+    sent: u8,
+) -> (
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+) {
+    let sent_clamped = sent.max(1);
+    let recv = rtts.len().min(sent_clamped as usize);
+    let loss_pct = if recv == 0 {
+        Some(100.0)
+    } else {
+        Some((((sent_clamped as usize - recv) as f64) / (sent_clamped as f64)) * 100.0)
+    };
+    if rtts.is_empty() {
+        return (loss_pct, None, None, None, None, None);
+    }
+    let last = *rtts.last().unwrap();
+    let avg = rtts.iter().sum::<f64>() / (rtts.len() as f64);
+    let best = rtts.iter().copied().fold(f64::INFINITY, f64::min);
+    let worst = rtts.iter().copied().fold(0.0f64, f64::max);
+    let variance = rtts.iter().map(|&x| (x - avg).powi(2)).sum::<f64>() / (rtts.len() as f64);
+    let stdev = variance.max(0.0).sqrt();
+    (
+        loss_pct,
+        Some(last),
+        Some(avg),
+        Some(best),
+        Some(worst),
+        Some(stdev),
+    )
 }
 
 /// Parse macOS `traceroute -I -n -q 3` and Windows `tracert -d` output into MTR-grade hops
@@ -408,20 +517,8 @@ pub(crate) fn parse_traceroute_output(raw: &str) -> Vec<RouteHop> {
 
         let recv_count = rtts.len().min(u8::MAX as usize) as u8;
         let sent = recv_count.saturating_add(star_count).max(1);
-        let loss_pct = if recv_count == 0 {
-            Some(100.0)
-        } else {
-            Some(((sent.saturating_sub(recv_count) as f64) / (sent as f64)) * 100.0)
-        };
-        let (avg_ms, best_ms, worst_ms) = if rtts.is_empty() {
-            (None, None, None)
-        } else {
-            let sum: f64 = rtts.iter().sum();
-            let avg = sum / (rtts.len() as f64);
-            let best = rtts.iter().copied().fold(f64::INFINITY, f64::min);
-            let worst = rtts.iter().copied().fold(0.0f64, f64::max);
-            (Some(avg), Some(best), Some(worst))
-        };
+        let (loss_pct, last_ms, avg_ms, best_ms, worst_ms, stdev_ms) =
+            compute_mtr_hop_stats(&rtts, sent);
 
         let (is_private, is_fake_ip, carrier_tag) = found_ip
             .as_deref()
@@ -434,8 +531,10 @@ pub(crate) fn parse_traceroute_output(raw: &str) -> Vec<RouteHop> {
             rtt_ms: avg_ms,
             loss_pct,
             sent,
+            last_ms,
             best_ms,
             worst_ms,
+            stdev_ms,
             city: None,
             country: None,
             asn: None,
@@ -495,46 +594,447 @@ pub(crate) fn summarize_backbone_tag(
     }
 }
 
-fn find_mtr_binary() -> Option<&'static str> {
-    [
-        "/opt/homebrew/sbin/mtr",
-        "/usr/local/sbin/mtr",
-        "/usr/sbin/mtr",
-        "/usr/bin/mtr",
-    ]
-    .into_iter()
-    .find(|&candidate| Path::new(candidate).exists())
-}
+#[cfg(target_os = "macos")]
+fn native_mtr_probe_ttl(
+    target_ip: Ipv4Addr,
+    ttl: u8,
+    rounds: u8,
+    bypass_ifindex: Option<u32>,
+) -> (Option<String>, Vec<f64>, bool) {
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_ICMP: i32 = 1;
+    const IP_TTL: i32 = 4;
+    const IP_BOUND_IF: i32 = 25;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDTIMEO: i32 = 0x1005;
+    const SO_RCVTIMEO: i32 = 0x1006;
 
-/// Run MTR (when permitted) or multi-probe ICMP traceroute (up to 26 hops, 3 probes/hop).
-/// On macOS, passing `bypass_iface` (e.g. `en0`) binds `-i en0` so physical router hops are
-/// revealed even when Clash Verge / Mihomo TUN (`utun0`) is active.
-fn run_mtr_or_trace(target: &str, bypass_iface: Option<&str>) -> (Vec<RouteHop>, String) {
-    // Tier 1: Try native `mtr` report mode if installed AND permitted without sudo
-    if bypass_iface.is_none()
-        && let Some(mtr_bin) = find_mtr_binary()
-        && let Ok(out) = Command::new(mtr_bin)
-            .args(["-r", "-n", "-c", "3", "-m", "26", "-w", target])
-            .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let hops = parse_mtr_report(&text);
-        if !hops.is_empty() {
-            return (hops, "mtr (ICMP ×3 · 最多 26 跳)".to_string());
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_len: u8,
+        sin_family: u8,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct TimeVal {
+        tv_sec: i64,
+        tv_usec: i32,
+        _pad: i32,
+    }
+
+    unsafe extern "C" {
+        fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *const core::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+        fn sendto(
+            fd: i32,
+            buf: *const core::ffi::c_void,
+            len: usize,
+            flags: i32,
+            addr: *const SockAddrIn,
+            addrlen: u32,
+        ) -> isize;
+        fn recvfrom(
+            fd: i32,
+            buf: *mut core::ffi::c_void,
+            len: usize,
+            flags: i32,
+            addr: *mut SockAddrIn,
+            addrlen: *mut u32,
+        ) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    struct FdGuard(i32);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = close(self.0);
+            }
         }
     }
 
-    // Tier 2: macOS setuid ICMP multi-probe traceroute (MTR-grade Loss%/Avg/Best/Worst without sudo!)
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP) };
+    if fd < 0 {
+        return (None, Vec::new(), false);
+    }
+    let _guard = FdGuard(fd);
+
+    let ttl_val = ttl as i32;
+    let tv_rcv = TimeVal {
+        tv_sec: 0,
+        tv_usec: 550_000,
+        _pad: 0,
+    };
+    let tv_snd = TimeVal {
+        tv_sec: 0,
+        tv_usec: 400_000,
+        _pad: 0,
+    };
+    unsafe {
+        let _ = setsockopt(
+            fd,
+            IPPROTO_IP,
+            IP_TTL,
+            (&ttl_val as *const i32).cast::<core::ffi::c_void>(),
+            core::mem::size_of::<i32>() as u32,
+        );
+        if let Some(ifidx) = bypass_ifindex {
+            let _ = setsockopt(
+                fd,
+                IPPROTO_IP,
+                IP_BOUND_IF,
+                (&ifidx as *const u32).cast::<core::ffi::c_void>(),
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            (&tv_rcv as *const TimeVal).cast::<core::ffi::c_void>(),
+            core::mem::size_of::<TimeVal>() as u32,
+        );
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            (&tv_snd as *const TimeVal).cast::<core::ffi::c_void>(),
+            core::mem::size_of::<TimeVal>() as u32,
+        );
+    }
+
+    let dst = SockAddrIn {
+        sin_len: core::mem::size_of::<SockAddrIn>() as u8,
+        sin_family: AF_INET as u8,
+        sin_port: 0,
+        sin_addr: u32::from_ne_bytes(target_ip.octets()),
+        sin_zero: [0; 8],
+    };
+
+    let mut hop_ip: Option<String> = None;
+    let mut rtts: Vec<f64> = Vec::with_capacity(rounds as usize);
+    let mut reached = false;
+    let mut buf = [0u8; 512];
+
+    for round in 0..rounds {
+        let seq = MTR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut pkt = [0u8; 16];
+        pkt[0] = 8; // ICMP Echo Request
+        pkt[1] = 0;
+        pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+        pkt[8..13].copy_from_slice(b"NDMTR");
+        pkt[13] = ttl;
+        pkt[14] = round;
+        let csum = icmp_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+
+        let start = Instant::now();
+        let sent = unsafe {
+            sendto(
+                fd,
+                pkt.as_ptr().cast::<core::ffi::c_void>(),
+                pkt.len(),
+                0,
+                &dst,
+                core::mem::size_of::<SockAddrIn>() as u32,
+            )
+        };
+        if sent < 0 {
+            continue;
+        }
+
+        while start.elapsed() < Duration::from_millis(550) {
+            let mut from = SockAddrIn {
+                sin_len: 0,
+                sin_family: 0,
+                sin_port: 0,
+                sin_addr: 0,
+                sin_zero: [0; 8],
+            };
+            let mut from_len = core::mem::size_of::<SockAddrIn>() as u32;
+            let n = unsafe {
+                recvfrom(
+                    fd,
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    buf.len(),
+                    0,
+                    &mut from,
+                    &mut from_len,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            if let Some(is_dst) = parse_icmp_mtr_reply(&buf[..n as usize], seq) {
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                let src_ip = Ipv4Addr::from(from.sin_addr.to_ne_bytes()).to_string();
+                if hop_ip.is_none() {
+                    hop_ip = Some(src_ip);
+                }
+                rtts.push(elapsed);
+                if is_dst {
+                    reached = true;
+                }
+                break;
+            }
+        }
+        if round + 1 < rounds {
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+
+    (hop_ip, rtts, reached)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_ifindex(name: &str) -> Option<u32> {
+    unsafe extern "C" {
+        fn if_nametoindex(ifname: *const core::ffi::c_char) -> u32;
+    }
+    let cstr = CString::new(name).ok()?;
+    let idx = unsafe { if_nametoindex(cstr.as_ptr()) };
+    (idx > 0).then_some(idx)
+}
+
+#[cfg(target_os = "windows")]
+fn native_mtr_probe_ttl(
+    target_ip: Ipv4Addr,
+    ttl: u8,
+    rounds: u8,
+) -> (Option<String>, Vec<f64>, bool) {
+    #[repr(C)]
+    struct IpOptionInformation {
+        ttl: u8,
+        tos: u8,
+        flags: u8,
+        options_size: u8,
+        #[cfg(target_pointer_width = "64")]
+        _pad: u32,
+        options_data: *mut u8,
+    }
+
+    #[repr(C)]
+    struct IcmpEchoReply {
+        address: u32,
+        status: u32,
+        round_trip_time: u32,
+        data_size: u16,
+        reserved: u16,
+        data: *mut core::ffi::c_void,
+        options_ttl: u8,
+        options_tos: u8,
+        options_flags: u8,
+        options_size: u8,
+        #[cfg(target_pointer_width = "64")]
+        _options_pad: u32,
+        options_data: *mut u8,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn IcmpCreateFile() -> isize;
+        fn IcmpCloseHandle(icmp_handle: isize) -> i32;
+        fn IcmpSendEcho(
+            icmp_handle: isize,
+            destination_address: u32,
+            request_data: *const core::ffi::c_void,
+            request_size: u16,
+            request_options: *const core::ffi::c_void,
+            reply_buffer: *mut core::ffi::c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+    }
+
+    struct IcmpHandleGuard(isize);
+    impl Drop for IcmpHandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = IcmpCloseHandle(self.0);
+            }
+        }
+    }
+
+    let handle = unsafe { IcmpCreateFile() };
+    if handle == 0 || handle == -1 {
+        return (None, Vec::new(), false);
+    }
+    let _guard = IcmpHandleGuard(handle);
+
+    let opts = IpOptionInformation {
+        ttl,
+        tos: 0,
+        flags: 0,
+        options_size: 0,
+        #[cfg(target_pointer_width = "64")]
+        _pad: 0,
+        options_data: core::ptr::null_mut(),
+    };
+    let payload = *b"NDMTR001";
+    let dest = u32::from_ne_bytes(target_ip.octets());
+    let mut hop_ip: Option<String> = None;
+    let mut rtts: Vec<f64> = Vec::with_capacity(rounds as usize);
+    let mut reached = false;
+
+    for round in 0..rounds {
+        let mut reply_buf = [0u64; 32];
+        let start = Instant::now();
+        let count = unsafe {
+            IcmpSendEcho(
+                handle,
+                dest,
+                payload.as_ptr().cast::<core::ffi::c_void>(),
+                payload.len() as u16,
+                (&opts as *const IpOptionInformation).cast::<core::ffi::c_void>(),
+                reply_buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                core::mem::size_of_val(&reply_buf) as u32,
+                600,
+            )
+        };
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        if count > 0 {
+            let reply = unsafe { core::ptr::read(reply_buf.as_ptr().cast::<IcmpEchoReply>()) };
+            // 0 = IP_SUCCESS (destination), 11013 = IP_TTL_EXPIRED_TRANSIT, 11014 = IP_TTL_EXPIRED_REASSEM
+            if reply.status == 0 || reply.status == 11013 || reply.status == 11014 {
+                let addr = Ipv4Addr::from(reply.address.to_ne_bytes()).to_string();
+                if hop_ip.is_none() {
+                    hop_ip = Some(addr);
+                }
+                let ms = if reply.round_trip_time > 0 {
+                    reply.round_trip_time as f64
+                } else {
+                    elapsed
+                };
+                rtts.push(ms);
+                if reply.status == 0 {
+                    reached = true;
+                }
+            }
+        }
+        if round + 1 < rounds {
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+
+    (hop_ip, rtts, reached)
+}
+
+/// Pure-Rust concurrent unprivileged MTR engine (TTL 1..=28 × 4 rounds in parallel, ~1.5–2.2s).
+/// Works with zero external tools and zero root/admin prompts on macOS and Windows.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn run_native_mtr(target: &str, bypass_iface: Option<&str>) -> Option<(Vec<RouteHop>, String)> {
+    const MAX_HOPS: u8 = 28;
+    const ROUNDS: u8 = 4;
+
+    let target_ip: Ipv4Addr = resolve_first_ipv4(target)?.parse().ok()?;
+
+    #[cfg(target_os = "macos")]
+    let (bypass_ifindex, engine_label) =
+        match bypass_iface.and_then(|n| resolve_ifindex(n).map(|i| (n, i))) {
+            Some((name, idx)) => (
+                Some(idx),
+                format!("Rust 原生免提权 MTR (ICMP {name} · ×{ROUNDS} 并发 · 28 跳)"),
+            ),
+            None => (
+                None,
+                format!("Rust 原生免提权 MTR (ICMP · ×{ROUNDS} 并发 · 28 跳)"),
+            ),
+        };
+
+    #[cfg(target_os = "windows")]
+    let engine_label = {
+        let _ = bypass_iface;
+        format!("Rust 原生免提权 MTR (IcmpSendEcho · ×{ROUNDS} 并发 · 28 跳)")
+    };
+
+    let raw_results: Vec<(u8, Option<String>, Vec<f64>, bool)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (1..=MAX_HOPS)
+            .map(|ttl| {
+                s.spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    let (ip, rtts, reached) =
+                        native_mtr_probe_ttl(target_ip, ttl, ROUNDS, bypass_ifindex);
+                    #[cfg(target_os = "windows")]
+                    let (ip, rtts, reached) = native_mtr_probe_ttl(target_ip, ttl, ROUNDS);
+                    (ttl, ip, rtts, reached)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    if raw_results.iter().all(|(_, ip, _, _)| ip.is_none()) {
+        return None;
+    }
+
+    let first_reached = raw_results
+        .iter()
+        .find(|(_, _, _, reached)| *reached)
+        .map(|(ttl, _, _, _)| *ttl);
+
+    let mut hops = Vec::new();
+    for (ttl, ip, rtts, _) in raw_results {
+        if let Some(end_ttl) = first_reached
+            && ttl > end_ttl
+        {
+            break;
+        }
+        let (loss_pct, last_ms, avg_ms, best_ms, worst_ms, stdev_ms) =
+            compute_mtr_hop_stats(&rtts, ROUNDS);
+        let (is_private, is_fake_ip, carrier_tag) = ip
+            .as_deref()
+            .map(classify_hop_ip)
+            .unwrap_or((false, false, None));
+        hops.push(RouteHop {
+            hop: ttl,
+            ip,
+            rtt_ms: avg_ms,
+            loss_pct,
+            sent: ROUNDS,
+            last_ms,
+            best_ms,
+            worst_ms,
+            stdev_ms,
+            city: None,
+            country: None,
+            asn: None,
+            carrier_tag: carrier_tag.map(str::to_string),
+            is_private,
+            is_fake_ip,
+        });
+    }
+
+    Some((trim_trailing_timeouts(hops), engine_label))
+}
+
+/// Run pure-Rust unprivileged concurrent MTR first, falling back to OS traceroute only if needed.
+fn run_mtr_or_trace(target: &str, bypass_iface: Option<&str>) -> (Vec<RouteHop>, String) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(res) = run_native_mtr(target, bypass_iface) {
+        return res;
+    }
+
+    // Fallback: OS traceroute / tracert
     #[cfg(target_os = "macos")]
     {
         let mut args = vec!["-I", "-n", "-q", "3", "-w", "1", "-m", "24"];
         let engine_label = if let Some(iface) = bypass_iface {
             args.push("-i");
             args.push(iface);
-            format!("ICMP 穿透 ({iface} · ×3 探针 · 24 跳)")
+            format!("ICMP 回退 ({iface} · ×3 探针 · 24 跳)")
         } else {
-            "ICMP MTR 模式 (×3 探针 · 24 跳)".to_string()
+            "ICMP 回退 (×3 探针 · 24 跳)".to_string()
         };
         args.push(target);
 
@@ -548,11 +1048,10 @@ fn run_mtr_or_trace(target: &str, bypass_iface: Option<&str>) -> (Vec<RouteHop>,
         (Vec::new(), engine_label)
     }
 
-    // Tier 3: Windows native ICMP tracert (3 probes/hop)
     #[cfg(target_os = "windows")]
     {
         let _ = bypass_iface;
-        let engine_label = "Windows tracert (ICMP ×3 · 24 跳)".to_string();
+        let engine_label = "Windows tracert 回退 (ICMP ×3 · 24 跳)".to_string();
         if let Ok(out) = Command::new("tracert")
             .args(["-d", "-h", "24", "-w", "700", target])
             .creation_flags(CREATE_NO_WINDOW)
@@ -1024,9 +1523,11 @@ fn probe_single_target(
                 ip: sys_resolved.clone(),
                 rtt_ms: Some(0.5),
                 loss_pct: Some(0.0),
-                sent: 3,
+                sent: 4,
+                last_ms: Some(0.5),
                 best_ms: Some(0.5),
                 worst_ms: Some(0.5),
+                stdev_ms: Some(0.0),
                 city: Some("本机虚拟网卡".to_string()),
                 country: None,
                 asn: Some(

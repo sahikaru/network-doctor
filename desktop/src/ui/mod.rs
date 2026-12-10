@@ -3512,8 +3512,8 @@ impl NetworkDoctorView {
                 &svc.hops,
             ),
             _ => (
-                "MTR 底层物理路由逐跳追踪 (穿透 TUN 实测宽带与跨境骨干)".to_string(),
-                "最多追踪 24 跳，每跳发 3 组 ICMP 探针计算真实丢包率 (Loss%) 与抖动区间，自动标注 CN2 GIA / 联通 9929 / 163 / 移动 CMI".to_string(),
+                "纯 Rust 原生免提权 MTR 逐跳追踪 (并发 28 跳 · 0 外部依赖)".to_string(),
+                "无需安装 mtr 或 sudo 密码，并发探测 28 跳 × 4 轮计算 Loss% / Avg / Best / Wrst / StDev，自动穿透 TUN 识别 CN2 GIA / 9929 / 163 / CMI".to_string(),
                 rt.trace_engine.clone(),
                 &rt.underlay_hops,
             ),
@@ -3539,8 +3539,8 @@ impl NetworkDoctorView {
                 .child(div().w(px(115.0)).child("城市 / 地区"))
                 .child(div().flex_1().min_w_0().child("ASN / 运营商"))
                 .child(div().w(px(95.0)).child("线路标签"))
-                .child(div().w(px(64.0)).child("Loss%"))
-                .child(div().w(px(185.0)).child("Avg / Best / Wrst")),
+                .child(div().w(px(60.0)).child("Loss%"))
+                .child(div().w(px(210.0)).child("Avg (Best/Wrst · ±StDev)")),
         );
 
         if hops_slice.is_empty() {
@@ -3583,11 +3583,13 @@ impl NetworkDoctorView {
                 } else {
                     pal.success
                 };
-                let rtt_text = match (hop.rtt_ms, hop.best_ms, hop.worst_ms) {
-                    (Some(avg), Some(best), Some(wrst)) if (wrst - best).abs() >= 0.2 => {
-                        format!("{avg:.1} ({best:.0}/{wrst:.0})")
+                let rtt_text = match (hop.rtt_ms, hop.best_ms, hop.worst_ms, hop.stdev_ms) {
+                    (Some(avg), Some(best), Some(wrst), Some(sd))
+                        if (wrst - best).abs() >= 0.2 || sd >= 0.1 =>
+                    {
+                        format!("{avg:.1} ({best:.0}/{wrst:.0} ±{sd:.1})")
                     }
-                    (Some(avg), _, _) => format!("{avg:.1} ms"),
+                    (Some(avg), _, _, _) => format!("{avg:.1} ms"),
                     _ => "*".to_string(),
                 };
 
@@ -3652,7 +3654,7 @@ impl NetworkDoctorView {
                             )
                             .child(
                                 div()
-                                    .w(px(64.0))
+                                    .w(px(60.0))
                                     .flex_shrink_0()
                                     .font_family(mono.clone())
                                     .text_size(px(11.0))
@@ -3661,11 +3663,11 @@ impl NetworkDoctorView {
                             )
                             .child(
                                 h_flex()
-                                    .w(px(185.0))
+                                    .w(px(210.0))
                                     .flex_shrink_0()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(div().w(px(64.0)).child(charts::dns_latency_bar(
+                                    .child(div().w(px(56.0)).child(charts::dns_latency_bar(
                                         hop.rtt_ms, max_hop_ms, pal,
                                     )))
                                     .child(

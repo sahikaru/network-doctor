@@ -134,8 +134,8 @@
       <div id="route-svc-table"></div>
     </div>
     <div class="card" style="margin-top:14px;">
-      <h3>MTR 底层逐跳路由追踪 <span class="muted" id="route-backbone-label">--</span></h3>
-      <table><thead><tr><th>Hop</th><th>跃点 IP</th><th>城市 / 地区</th><th>ASN / 运营商</th><th>线路标签</th><th>Loss%</th><th>Avg / Best / Wrst</th></tr></thead>
+      <h3>纯 Rust 原生免提权 MTR 逐跳路由追踪 <span class="muted" id="route-backbone-label">--</span></h3>
+      <table><thead><tr><th>Hop</th><th>跃点 IP</th><th>城市 / 地区</th><th>ASN / 运营商</th><th>线路标签</th><th>Loss%</th><th>Avg (Best/Wrst · ±StDev)</th></tr></thead>
       <tbody id="route-hops-tbody"></tbody></table>
     </div>
   </section>
@@ -338,7 +338,7 @@ function renderRoute(st) {
 
   const hops = rt.underlay_hops || [];
   $("route-hops-tbody").innerHTML = hops.length
-    ? hops.map((h) => `<tr><td class="mono">#${h.hop}</td><td class="mono">${esc(h.ip || "*")}</td><td>${esc((h.city || "") + (h.country ? " · "+h.country : "") || (h.is_private ? "局域网" : "--"))}</td><td class="muted">${esc(h.asn || "--")}</td><td>${h.carrier_tag ? `<span class="badge Info">${esc(h.carrier_tag)}</span>` : ""}</td><td class="mono">${typeof h.loss_pct === "number" ? h.loss_pct.toFixed(0)+"%" : "--"}</td><td class="mono">${esc(fmtMs(h.rtt_ms))}${typeof h.best_ms==="number"&&typeof h.worst_ms==="number" ? ` (${h.best_ms.toFixed(0)}/${h.worst_ms.toFixed(0)})` : ""}</td></tr>`).join("")
+    ? hops.map((h) => `<tr><td class="mono">#${h.hop}</td><td class="mono">${esc(h.ip || "*")}</td><td>${esc((h.city || "") + (h.country ? " · "+h.country : "") || (h.is_private ? "局域网" : "--"))}</td><td class="muted">${esc(h.asn || "--")}</td><td>${h.carrier_tag ? `<span class="badge Info">${esc(h.carrier_tag)}</span>` : ""}</td><td class="mono">${typeof h.loss_pct === "number" ? h.loss_pct.toFixed(0)+"%" : "--"}</td><td class="mono">${esc(fmtMs(h.rtt_ms))}${typeof h.best_ms==="number"&&typeof h.worst_ms==="number" ? ` (${h.best_ms.toFixed(0)}/${h.worst_ms.toFixed(0)}${typeof h.stdev_ms==="number" ? " ±"+h.stdev_ms.toFixed(1) : ""})` : ""}</td></tr>`).join("")
     : `<tr><td colspan="7" class="muted">暂无逐跳路由数据，点击「立即探测全链路」开始追踪。</td></tr>`;
 }
 
