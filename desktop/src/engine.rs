@@ -60,11 +60,20 @@ impl EngineHandle {
             thread::Builder::new()
                 .name("nd-realtime".into())
                 .spawn(move || {
+                    // Populate interfaces once before firing initial system audit to avoid empty-interface boot race.
+                    let mut if_collector = system::InterfaceCollector::new();
+                    let (interfaces, total_rx, total_tx) = if_collector.poll();
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.interfaces = interfaces;
+                        st.total_rx_bps = total_rx;
+                        st.total_tx_bps = total_tx;
+                    }
                     let _ = boot_tx.send(WorkerCommand::RunSystemAudit);
                     let _ = boot_tx.send(WorkerCommand::RunDnsBenchmark);
                     let _ = boot_tx.send(WorkerCommand::ScanWifiSpectrum);
                     let _ = boot_tx.send(WorkerCommand::ProbeAllDomains);
-                    realtime_loop(state, waker, storage, rf_guard);
+                    realtime_loop(state, waker, storage, rf_guard, if_collector);
                 })
                 .expect("spawn realtime thread");
         }
@@ -130,8 +139,8 @@ fn realtime_loop(
     waker: Arc<Mutex<Option<WakeFn>>>,
     storage: Arc<Storage>,
     rf_guard: Arc<AtomicBool>,
+    mut if_collector: system::InterfaceCollector,
 ) {
-    let mut if_collector = system::InterfaceCollector::new();
     let mut seq = 0u64;
     let mut last_channel = 0i32;
     let mut last_gw_refresh = Instant::now() - Duration::from_secs(60);
@@ -490,15 +499,18 @@ fn command_loop(
                 let st2 = Arc::clone(&state);
                 let wk2 = Arc::clone(&waker);
                 thread::spawn(move || {
-                    let proxy = {
+                    let interfaces = {
                         let mut st = st2.lock().unwrap();
                         st.claude_diag.running = true;
                         st.revision += 1;
-                        st.proxy.clone()
+                        st.interfaces.clone()
                     };
                     notify_ui(&wk2);
+                    // Refresh live proxy & TUN state right before probing so toggles in Clash Verge take effect immediately.
+                    let proxy = system::audit_proxy_and_system(&interfaces);
                     let report = probe::run_claude_diagnostics(&proxy);
                     let mut st = st2.lock().unwrap();
+                    st.proxy = proxy;
                     st.claude_diag = report;
                     st.revision += 1;
                     drop(st);
@@ -509,15 +521,18 @@ fn command_loop(
                 let st2 = Arc::clone(&state);
                 let wk2 = Arc::clone(&waker);
                 thread::spawn(move || {
-                    let proxy = {
+                    let interfaces = {
                         let mut st = st2.lock().unwrap();
                         st.gemini_diag.running = true;
                         st.revision += 1;
-                        st.proxy.clone()
+                        st.interfaces.clone()
                     };
                     notify_ui(&wk2);
+                    // Refresh live proxy & TUN state right before probing so toggles in Clash Verge take effect immediately.
+                    let proxy = system::audit_proxy_and_system(&interfaces);
                     let report = probe::run_gemini_diagnostics(&proxy);
                     let mut st = st2.lock().unwrap();
+                    st.proxy = proxy;
                     st.gemini_diag = report;
                     st.revision += 1;
                     drop(st);

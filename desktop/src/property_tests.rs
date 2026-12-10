@@ -14,7 +14,8 @@ use crate::collectors::probe::{
     is_google_sorry_location, is_location_not_supported_error, parse_ping_rtt_ms,
 };
 use crate::collectors::system::{
-    normalize_mac, parse_windows_dns_servers, parse_windows_proxy_reg,
+    is_tun_interface, normalize_mac, parse_macos_tun_interfaces, parse_windows_dns_servers,
+    parse_windows_proxy_reg,
 };
 use crate::collectors::wifi::{
     parse_netsh_interfaces, parse_netsh_networks, signal_pct_to_rssi_dbm,
@@ -618,4 +619,50 @@ fn prop_antigravity_location_and_failed_precondition_invariants() {
     );
     assert_eq!(sup_c, Some(true));
     assert!(msg_c.contains("country-association-form"));
+}
+
+#[test]
+fn prop_clash_verge_tun_detection_invariants() {
+    let mut rng = Rng::from_env(0x7091_0009);
+
+    let ifconfig_sample = r#"
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 11.10.172.195 netmask 0xffff8000 broadcast 11.10.255.255
+utun1: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+utun2: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+"#;
+    let route_sample = r#"
+Destination        Gateway            Flags               Netif Expire
+default            11.10.128.1        UGScg                 en0
+1                  198.18.0.1         UGSc                utun0
+2/7                198.18.0.1         UGSc                utun0
+64/2               198.18.0.1         UGSc                utun0
+"#;
+    let tuns = parse_macos_tun_interfaces(ifconfig_sample, route_sample);
+    assert_eq!(tuns.len(), 1);
+    assert!(tuns[0].starts_with("utun0") && tuns[0].contains("198.18.0.1"));
+
+    // Idle Apple utun1/utun2 without IPv4 routes must NOT false-positive as active TUN
+    let idle_only = r#"
+utun1: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+utun2: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+"#;
+    assert!(parse_macos_tun_interfaces(idle_only, "default 192.168.1.1 UGScg en0").is_empty());
+
+    // Windows Clash Verge / Mihomo / Wintun / fake-ip interface recognition
+    assert!(is_tun_interface("Meta", &[]));
+    assert!(is_tun_interface("Clash", &[]));
+    assert!(is_tun_interface(
+        "Ethernet 3",
+        &["198.18.0.1/30".to_string()]
+    ));
+    assert!(!is_tun_interface("en0", &["192.168.1.10/24".to_string()]));
+
+    for _ in 0..500 {
+        let a = rng.gen_ascii_noise(200);
+        let b = rng.gen_ascii_noise(200);
+        let _ = parse_macos_tun_interfaces(&a, &b);
+    }
 }

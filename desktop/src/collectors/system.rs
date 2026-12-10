@@ -6,6 +6,130 @@ use sysinfo::Networks;
 
 use crate::model::{DnsBenchmark, InterfaceStats, ProxyAudit, RouterInfo};
 
+pub(crate) fn is_tun_interface(name: &str, ips: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let by_name = lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("wg")
+        || lower.starts_with("ppp")
+        || lower.contains("clash")
+        || lower.contains("mihomo")
+        || lower.contains("wintun")
+        || lower.contains("sing-box")
+        || lower.contains("surge")
+        || lower.contains("tailscale")
+        || lower == "meta";
+    let by_fake_ip = ips.iter().any(|ip| ip.starts_with("198.18."));
+    by_name || by_fake_ip
+}
+
+/// Parse macOS `ifconfig` and `netstat -rn -f inet` outputs to identify active IPv4 TUN
+/// interfaces (e.g., Clash Verge / Mihomo `utun0` with `198.18.0.1` + global split routes)
+/// while filtering out idle macOS system `utun` interfaces that carry no IPv4 traffic.
+#[allow(dead_code)]
+pub(crate) fn parse_macos_tun_interfaces(ifconfig_out: &str, route_out: &str) -> Vec<String> {
+    let mut routed_tuns: Vec<String> = Vec::new();
+    for line in route_out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 {
+            let dest = cols[0];
+            let netif = cols[3];
+            if (netif.starts_with("utun") || netif.starts_with("tun") || netif.starts_with("ppp"))
+                && matches!(
+                    dest,
+                    "default"
+                        | "0/1"
+                        | "128.0/1"
+                        | "1"
+                        | "2/7"
+                        | "4/6"
+                        | "8/5"
+                        | "16/4"
+                        | "32/3"
+                        | "64/2"
+                        | "128/1"
+                        | "198.18"
+                )
+                && !routed_tuns.iter().any(|x| x == netif)
+            {
+                routed_tuns.push(netif.to_string());
+            }
+        }
+    }
+
+    let mut current_iface: Option<String> = None;
+    let mut current_up = false;
+    let mut results: Vec<String> = Vec::new();
+
+    for line in ifconfig_out.lines() {
+        if !line.starts_with('\t') && !line.starts_with(' ') {
+            if let Some((name, rest)) = line.split_once(':') {
+                let name = name.trim();
+                current_up = rest.contains("UP") && rest.contains("RUNNING");
+                if name.starts_with("utun") || name.starts_with("tun") || name.starts_with("ppp") {
+                    current_iface = Some(name.to_string());
+                } else {
+                    current_iface = None;
+                }
+            }
+            continue;
+        }
+
+        if let Some(ref iface) = current_iface
+            && current_up
+        {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("inet ")
+                && let Some(ip) = rest.split_whitespace().next()
+                && ip.parse::<IpAddr>().is_ok()
+            {
+                let is_fake_ip = ip.starts_with("198.18.");
+                let is_routed = routed_tuns.iter().any(|r| r == iface);
+                if is_fake_ip || is_routed {
+                    let label = if is_fake_ip {
+                        format!("{iface} ({ip} · Proxy TUN)")
+                    } else {
+                        format!("{iface} ({ip})")
+                    };
+                    if !results.iter().any(|r| r.starts_with(&format!("{iface} "))) {
+                        results.push(label);
+                    }
+                }
+            }
+        }
+    }
+
+    for r in routed_tuns {
+        if !results
+            .iter()
+            .any(|x| x == &r || x.starts_with(&format!("{r} ")))
+        {
+            results.push(r);
+        }
+    }
+    // Prioritize 198.18.x.x Proxy TUN first for clear UI display
+    results.sort_by_key(|s| if s.contains("198.18.") { 0 } else { 1 });
+    results
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_active_tuns() -> Vec<String> {
+    let ifconfig_out = Command::new("ifconfig")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let route_out = Command::new("netstat")
+        .args(["-rn", "-f", "inet"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    parse_macos_tun_interfaces(&ifconfig_out, &route_out)
+}
+
 pub struct InterfaceCollector {
     networks: Networks,
     last_refresh: Instant,
@@ -43,10 +167,7 @@ impl InterfaceCollector {
                 .map(|net| format!("{}/{}", net.addr, net.prefix))
                 .collect();
 
-            let is_tun = name.starts_with("utun")
-                || name.starts_with("tun")
-                || name.starts_with("wg")
-                || name.starts_with("ppp");
+            let is_tun = is_tun_interface(name, &ips);
             let is_loopback = name.starts_with("lo");
             let is_active = !is_loopback
                 && (!ips.is_empty() || rx_bps > 0 || tx_bps > 0 || data.total_received() > 0);
@@ -358,8 +479,26 @@ pub fn audit_router(gateway_ip: Option<&str>) -> RouterInfo {
 pub fn audit_proxy_and_system(interfaces: &[InterfaceStats]) -> ProxyAudit {
     let mut audit = ProxyAudit::default();
 
+    #[cfg(target_os = "macos")]
+    {
+        // Query live kernel ifconfig + routing table so Clash Verge / Mihomo / Surge TUN
+        // is detected accurately even before sysinfo refreshes or when idle Apple utuns exist.
+        audit.tun_interfaces = detect_macos_active_tuns();
+    }
+
     for iface in interfaces {
-        if iface.is_tun {
+        #[cfg(not(target_os = "macos"))]
+        if iface.is_tun && !audit.tun_interfaces.contains(&iface.name) {
+            audit.tun_interfaces.push(iface.name.clone());
+        }
+        #[cfg(target_os = "macos")]
+        if iface.is_tun
+            && iface.ips.iter().any(|ip| ip.starts_with("198.18."))
+            && !audit
+                .tun_interfaces
+                .iter()
+                .any(|t| t == &iface.name || t.starts_with(&format!("{} ", iface.name)))
+        {
             audit.tun_interfaces.push(iface.name.clone());
         }
         for ip in &iface.ips {
