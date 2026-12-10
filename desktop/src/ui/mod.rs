@@ -2138,6 +2138,40 @@ impl NetworkDoctorView {
         )
         .trim()
         .to_string();
+        let has_antigravity_loc =
+            report.google_geo_country.is_some() || report.location_verdict.is_some();
+        let google_loc_display = match (
+            report.google_geo_country.as_deref(),
+            report.google_geo_source.as_deref(),
+        ) {
+            (Some(gl), Some(src)) => {
+                format!("{} ({src})", crate::collectors::probe::country_label_zh(gl))
+            }
+            (Some(gl), None) => crate::collectors::probe::country_label_zh(gl),
+            (None, Some(src)) => format!("未识别 ({src})"),
+            (None, None) => "未获取到".to_string(),
+        };
+        let api_gate_display = match report.location_supported {
+            Some(true) => "通过地区校验 (API 支持)".to_string(),
+            Some(false) => "FAILED_PRECONDITION (400 · 不支持)".to_string(),
+            None => "未完成直测".to_string(),
+        };
+        let geo_match_display = match (
+            report.egress_country.as_deref(),
+            report.google_geo_country.as_deref(),
+        ) {
+            (Some(ext), Some(gl)) if ext.eq_ignore_ascii_case(gl) => {
+                format!("一致 ({})", gl.to_ascii_uppercase())
+            }
+            (Some(ext), Some(gl)) => {
+                format!(
+                    "不一致：外部 {} ≠ Google {}",
+                    ext.to_ascii_uppercase(),
+                    gl.to_ascii_uppercase()
+                )
+            }
+            _ => "--".to_string(),
+        };
 
         v_flex()
             .w_full()
@@ -2211,6 +2245,54 @@ impl NetworkDoctorView {
                                 pal,
                             )),
                     )
+                    .when(has_antigravity_loc, |el| {
+                        let verdict_kind = match report.location_supported {
+                            Some(false) => AlertKind::Error,
+                            Some(true) => {
+                                if !report.tun_active || report.ipv6_leak {
+                                    AlertKind::Warning
+                                } else {
+                                    AlertKind::Success
+                                }
+                            }
+                            None => AlertKind::Info,
+                        };
+                        let title = report.location_error_code.clone().unwrap_or_else(|| {
+                            "Antigravity / Google 视角 Location 与地区资格实测".to_string()
+                        });
+                        let body = report.location_verdict.clone().unwrap_or_default();
+                        el.child(
+                            div()
+                                .w_full()
+                                .grid()
+                                .grid_cols(3)
+                                .gap(px(10.0))
+                                .child(meta_tile(
+                                    "Antigravity / Google 判定位置",
+                                    &google_loc_display,
+                                    mono.clone(),
+                                    pal,
+                                ))
+                                .child(meta_tile(
+                                    "API 地区资格实测",
+                                    &api_gate_display,
+                                    mono.clone(),
+                                    pal,
+                                ))
+                                .child(meta_tile(
+                                    "内外 GeoIP 一致性",
+                                    &geo_match_display,
+                                    mono.clone(),
+                                    pal,
+                                )),
+                        )
+                        .child(alert_banner(
+                            verdict_kind,
+                            Some(title),
+                            body,
+                            pal,
+                        ))
+                    })
                     .children(report.findings.iter().map(|f| {
                         let msg = format!("{} —— {}", f.detail, f.action);
                         let kind = match f.severity {
@@ -2233,7 +2315,11 @@ impl NetworkDoctorView {
                             .child(format!("核心域名矩阵探测 ({} 端点)", report.probes.len())),
                     )
                     .children(report.probes.iter().map(|p| {
-                        let (st_tone, st_lbl) = if p.cf_blocked {
+                        let (st_tone, st_lbl) = if p.note.contains("FAILED_PRECONDITION") {
+                            (BadgeTone::Danger, "地区不支持 400")
+                        } else if p.note.contains("/sorry") {
+                            (BadgeTone::Danger, "Google /sorry")
+                        } else if p.cf_blocked {
                             (BadgeTone::Danger, "CF 403 盾")
                         } else if p.ok {
                             (BadgeTone::Success, "连通")

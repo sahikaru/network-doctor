@@ -9,7 +9,10 @@ use std::path::PathBuf;
 
 use chrono::Local;
 
-use crate::collectors::probe::{icmp_checksum, is_google_sorry_location, parse_ping_rtt_ms};
+use crate::collectors::probe::{
+    explain_antigravity_location, extract_google_gl_country, icmp_checksum,
+    is_google_sorry_location, is_location_not_supported_error, parse_ping_rtt_ms,
+};
 use crate::collectors::system::{
     normalize_mac, parse_windows_dns_servers, parse_windows_proxy_reg,
 };
@@ -540,4 +543,79 @@ fn prop_google_sorry_and_web_request_parser_invariants() {
         let noise = rng.gen_ascii_noise(128);
         let _ = parse_request_line(&noise);
     }
+}
+
+#[test]
+fn prop_antigravity_location_and_failed_precondition_invariants() {
+    let mut rng = Rng::from_env(0x6E01_0008);
+
+    // 1) Google GL extraction from YouTube / Google HTML payloads
+    assert_eq!(
+        extract_google_gl_country(r#"{"INNERTUBE_CONTEXT_GL":"US","hl":"en"}"#),
+        Some("US".to_string())
+    );
+    assert_eq!(
+        extract_google_gl_country(r#"ytcfg.set({"GL":"hk","HL":"en"});"#),
+        Some("HK".to_string())
+    );
+    assert_eq!(
+        extract_google_gl_country(r#"{"countryCode":"JP"}"#),
+        Some("JP".to_string())
+    );
+    for _ in 0..500 {
+        let noise = rng.gen_ascii_noise(200);
+        if let Some(code) = extract_google_gl_country(&noise) {
+            assert_eq!(code.len(), 2);
+            assert!(code.chars().all(|c| c.is_ascii_uppercase()));
+        }
+    }
+
+    // 2) Exact detection of FAILED_PRECONDITION (400): User location is not supported
+    let err_json = r#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#;
+    assert!(is_location_not_supported_error(400, err_json));
+    assert!(!is_location_not_supported_error(
+        401,
+        r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#
+    ));
+    assert!(!is_location_not_supported_error(200, err_json));
+
+    // 3) Attribution branches
+    // Case A: IP sent-to-China mismatch (external US, Google GL = CN)
+    let (sup_a, msg_a) = explain_antigravity_location(
+        Some("US"),
+        Some("CN"),
+        Some(false),
+        true,
+        false,
+        true,
+        false,
+    );
+    assert_eq!(sup_a, Some(false));
+    assert!(msg_a.contains("IP 送中") && msg_a.contains("CN"));
+
+    // Case B: Proxy passes but direct hits 400 and TUN is off
+    let (sup_b, msg_b) = explain_antigravity_location(
+        Some("US"),
+        Some("US"),
+        Some(true),
+        true,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(sup_b, Some(true));
+    assert!(msg_b.contains("TUN"));
+
+    // Case C: Fully clean network -> surfaces Google Account country-association guidance
+    let (sup_c, msg_c) = explain_antigravity_location(
+        Some("US"),
+        Some("US"),
+        Some(true),
+        false,
+        false,
+        true,
+        false,
+    );
+    assert_eq!(sup_c, Some(true));
+    assert!(msg_c.contains("country-association-form"));
 }

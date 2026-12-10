@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
 #[cfg(target_os = "macos")]
@@ -558,6 +559,272 @@ pub(crate) fn is_google_sorry_location(url: &str) -> bool {
     url.to_ascii_lowercase().contains("/sorry/")
 }
 
+/// Detects Gemini / Antigravity `FAILED_PRECONDITION (400): User location is not supported` responses.
+pub(crate) fn is_location_not_supported_error(status: u16, body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    (status == 400 || status == 403)
+        && (lower.contains("user location is not supported")
+            || (lower.contains("failed_precondition") && lower.contains("location")))
+}
+
+/// Countries/regions known to be unsupported by Gemini API / Google Antigravity.
+pub(crate) fn is_antigravity_restricted_country(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_uppercase().as_str(),
+        "CN" | "HK" | "MO" | "RU" | "BY" | "KP" | "IR" | "SY" | "CU"
+    )
+}
+
+pub(crate) fn country_label_zh(code: &str) -> String {
+    let upper = code.trim().to_ascii_uppercase();
+    let name = match upper.as_str() {
+        "CN" => "中国大陆",
+        "HK" => "中国香港",
+        "MO" => "中国澳门",
+        "TW" => "中国台湾",
+        "US" => "美国",
+        "JP" => "日本",
+        "SG" => "新加坡",
+        "KR" => "韩国",
+        "GB" => "英国",
+        "DE" => "德国",
+        "FR" => "法国",
+        "NL" => "荷兰",
+        "CA" => "加拿大",
+        "AU" => "澳大利亚",
+        "RU" => "俄罗斯",
+        "BY" => "白俄罗斯",
+        "IR" => "伊朗",
+        "KP" => "朝鲜",
+        "SY" => "叙利亚",
+        "CU" => "古巴",
+        _ => return upper,
+    };
+    format!("{upper} ({name})")
+}
+
+/// Extract Google's internal GeoIP 2-letter `GL` country code from YouTube / Google HTML/JSON.
+pub(crate) fn extract_google_gl_country(body: &str) -> Option<String> {
+    for pattern in [
+        "\"GL\":\"",
+        "\"gl\":\"",
+        "\"countryCode\":\"",
+        "\"COUNTRY_CODE\":\"",
+        "\"INNERTUBE_CONTEXT_GL\":\"",
+    ] {
+        if let Some(pos) = body.find(pattern) {
+            let rest = &body[pos + pattern.len()..];
+            let code: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            if code.len() == 2 {
+                return Some(code.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+fn read_body_prefix(resp: ureq::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(16 * 1024));
+    let _ = resp
+        .into_reader()
+        .take(max_bytes as u64)
+        .read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Probe Google's internal GeoIP view (`GL` country code) via YouTube & Google homepages.
+fn probe_google_geo_location(proxy_url: Option<&str>) -> (Option<String>, Option<String>, bool) {
+    let agent = build_agent(proxy_url, 6);
+    for (source, url) in [
+        ("YouTube/Google GL", "https://www.youtube.com/?hl=en"),
+        ("Google Search GL", "https://www.google.com/?hl=en"),
+    ] {
+        match agent
+            .get(url)
+            .set(
+                "User-Agent",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .call()
+        {
+            Ok(resp) => {
+                let final_url = resp.get_url().to_string();
+                if is_google_sorry_location(&final_url) {
+                    return (None, Some(format!("{source} (/sorry 拦截)")), true);
+                }
+                let body = read_body_prefix(resp, 160 * 1024);
+                if let Some(gl) = extract_google_gl_country(&body) {
+                    return (Some(gl), Some(source.to_string()), false);
+                }
+            }
+            Err(ureq::Error::Status(_, resp)) => {
+                let final_url = resp.get_url().to_string();
+                let sorry = is_google_sorry_location(&final_url)
+                    || resp
+                        .header("location")
+                        .is_some_and(is_google_sorry_location);
+                if sorry {
+                    return (None, Some(format!("{source} (/sorry 拦截)")), true);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    (None, None, false)
+}
+
+/// Directly probe the Gemini / Antigravity API location precondition gate.
+fn probe_antigravity_api_location(proxy_url: Option<&str>) -> (Option<bool>, Option<String>) {
+    let agent = build_agent(proxy_url, 6);
+    let url = "https://generativelanguage.googleapis.com/v1beta/models";
+    match agent
+        .get(url)
+        .set("User-Agent", "NetworkDoctor-AntigravityDiag/0.2")
+        .call()
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = read_body_prefix(resp, 8 * 1024);
+            if is_location_not_supported_error(status, &body) {
+                (
+                    Some(false),
+                    Some(
+                        "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+                            .to_string(),
+                    ),
+                )
+            } else {
+                (Some(true), None)
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = read_body_prefix(resp, 8 * 1024);
+            if is_location_not_supported_error(code, &body) {
+                (
+                    Some(false),
+                    Some(format!(
+                        "FAILED_PRECONDITION (code {code}): User location is not supported for the API use."
+                    )),
+                )
+            } else if matches!(code, 401 | 403) {
+                (Some(true), None)
+            } else {
+                (None, Some(format!("HTTP {code}")))
+            }
+        }
+        Err(_) => (None, None),
+    }
+}
+
+/// Synthesize where Antigravity thinks the user is located and why `User location is not supported` occurs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn explain_antigravity_location(
+    egress_country: Option<&str>,
+    google_gl: Option<&str>,
+    api_supported: Option<bool>,
+    direct_api_blocked: bool,
+    google_sorry: bool,
+    tun_active: bool,
+    ipv6_leak: bool,
+) -> (Option<bool>, String) {
+    let gl_restricted = google_gl.is_some_and(is_antigravity_restricted_country);
+    let ip_restricted = egress_country.is_some_and(is_antigravity_restricted_country);
+
+    let perceived_loc = google_gl
+        .map(country_label_zh)
+        .or_else(|| egress_country.map(country_label_zh))
+        .unwrap_or_else(|| "未知地区".to_string());
+
+    if api_supported == Some(false) || gl_restricted || ip_restricted {
+        let mut reasons = Vec::new();
+        if let (Some(ext), Some(gl)) = (egress_country, google_gl)
+            && !is_antigravity_restricted_country(ext)
+            && is_antigravity_restricted_country(gl)
+        {
+            reasons.push(format!(
+                "典型「IP 送中」：外部 IP 库显示 {}，但 Google 内部 GeoIP 将该 IP 判定为受限地区 {}",
+                country_label_zh(ext),
+                country_label_zh(gl)
+            ));
+        } else if gl_restricted {
+            reasons.push(format!(
+                "Google 内部 GeoIP 将当前出口判定为不支持地区 {}（Antigravity / Gemini API 屏蔽 CN/HK/MO/RU/BY 等地区）",
+                perceived_loc
+            ));
+        } else if ip_restricted {
+            reasons.push(format!(
+                "当前出口 IP 归属 {}，属于 Google Antigravity / Gemini API 明确屏蔽的受限地区",
+                perceived_loc
+            ));
+        } else if api_supported == Some(false) {
+            reasons.push(format!(
+                "Gemini API 直测直接返回 FAILED_PRECONDITION (code 400)：Google 服务端判定当前出口 ({}) 不在 API 支持白名单内（常见于共享机房 IP 被送中或受限地区）",
+                perceived_loc
+            ));
+        }
+        if ipv6_leak {
+            reasons.push("本机存在公网 IPv6，Google 优先走 IPv6 容易暴露国内真实地址".into());
+        }
+        if !tun_active {
+            reasons.push("未开启 TUN 模式，Antigravity 原生进程可能绕过系统 HTTP 代理直连".into());
+        }
+        return (
+            Some(false),
+            format!(
+                "Antigravity 视角位置：{}（不支持）—— {}",
+                perceived_loc,
+                reasons.join("；")
+            ),
+        );
+    }
+
+    if api_supported == Some(true) && ((direct_api_blocked && !tun_active) || ipv6_leak) {
+        let mut hints = Vec::new();
+        if direct_api_blocked && !tun_active {
+            hints.push("代理通道已通过地区校验，但本机直连直接触发 FAILED_PRECONDITION (400) 且未开 TUN：Antigravity 客户端/CLI 的 gRPC 流量大概率绕过了系统 HTTP 代理直连本地宽带");
+        }
+        if ipv6_leak {
+            hints.push(
+                "本机存在公网 IPv6，Google 双栈优先走 IPv6 会绕过 IPv4 代理导致地区判定回退到国内",
+            );
+        }
+        return (
+            Some(true),
+            format!(
+                "Antigravity 代理视角：{}（代理本身支持，但存在直连/IPv6 泄露）—— {}",
+                perceived_loc,
+                hints.join("；")
+            ),
+        );
+    }
+
+    if api_supported == Some(true) {
+        let sorry_note = if google_sorry {
+            "（注意：当前出口命中了 Google /sorry IP 滥用风控）"
+        } else {
+            ""
+        };
+        return (
+            Some(true),
+            format!(
+                "Antigravity 网络视角：{}（API 地区校验已通过）{}。若 Antigravity 仍报 FAILED_PRECONDITION (400)，通常是【Google 账号关联国家/地区】仍绑定在受限区（如 CN/HK），需更换美/日区账号或在 policies.google.com/country-association-form 提交账号地区变更。",
+                perceived_loc, sorry_note
+            ),
+        );
+    }
+
+    (
+        None,
+        format!(
+            "Antigravity 视角位置：{}（未能完成 API 地区直测，请检查代理连通性与 TUN 接管）",
+            perceived_loc
+        ),
+    )
+}
+
 fn probe_ai_matrix(
     endpoints: &[(&str, &str, &str)],
     proxy_url: Option<&str>,
@@ -611,10 +878,20 @@ fn probe_ai_host(host: &str, role: &str, url: &str, proxy_url: Option<&str>) -> 
                 || resp
                     .header("location")
                     .is_some_and(is_google_sorry_location);
-            let cf_blocked = google_sorry || (code == 403 && is_cf && !host.starts_with("api."));
+            let body_prefix = if matches!(code, 400 | 403) && host.contains("google") {
+                read_body_prefix(resp, 4 * 1024)
+            } else {
+                String::new()
+            };
+            let loc_blocked = is_location_not_supported_error(code, &body_prefix);
+            let cf_blocked =
+                google_sorry || loc_blocked || (code == 403 && is_cf && !host.starts_with("api."));
             let ok = !google_sorry
+                && !loc_blocked
                 && (matches!(code, 400 | 401 | 404 | 405) || (code == 403 && !cf_blocked));
-            let note = if google_sorry {
+            let note = if loc_blocked {
+                format!("FAILED_PRECONDITION ({code}): User location is not supported")
+            } else if google_sorry {
                 "触发 Google /sorry IP 滥用风控页".to_string()
             } else if cf_blocked {
                 "命中 Cloudflare 403 风控盾".to_string()
@@ -785,13 +1062,12 @@ pub fn run_claude_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
         probes,
         findings,
         fix_command,
+        ..AiDiagReport::default()
     }
 }
 
 pub fn run_gemini_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
     let proxy_url = active_proxy_url(proxy);
-    let (egress_ip, egress_org, egress_country, egress_city) =
-        fetch_egress_info(proxy_url.as_deref());
 
     let endpoints = [
         (
@@ -816,8 +1092,8 @@ pub fn run_gemini_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
         ),
         (
             "generativelanguage.googleapis.com",
-            "Gemini API 端点",
-            "https://generativelanguage.googleapis.com/",
+            "Gemini API 地区前置校验",
+            "https://generativelanguage.googleapis.com/v1beta/models",
         ),
         (
             "oauth2.googleapis.com",
@@ -852,28 +1128,110 @@ pub fn run_gemini_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
         ),
     ];
 
-    let probes = probe_ai_matrix(&endpoints, proxy_url.as_deref());
+    // Run egress lookup, Google internal GL check, Antigravity API geo-gate check,
+    // optional direct-leak check, and 12-endpoint matrix concurrently.
+    let (
+        (egress_ip, egress_org, egress_country, egress_city),
+        (google_geo_country, google_geo_source, google_sorry),
+        (api_supported, api_error_code),
+        direct_api_blocked,
+        probes,
+    ) = std::thread::scope(|s| {
+        let p_ref = proxy_url.as_deref();
+        let h_egress = s.spawn(move || fetch_egress_info(p_ref));
+        let h_gl = s.spawn(move || probe_google_geo_location(p_ref));
+        let h_api = s.spawn(move || probe_antigravity_api_location(p_ref));
+        let h_direct = s.spawn(move || {
+            if p_ref.is_some() {
+                probe_antigravity_api_location(None).0 == Some(false)
+            } else {
+                false
+            }
+        });
+        let h_matrix = s.spawn(move || probe_ai_matrix(&endpoints, p_ref));
+
+        (
+            h_egress.join().unwrap_or((None, None, None, None)),
+            h_gl.join().unwrap_or((None, None, false)),
+            h_api.join().unwrap_or((None, None)),
+            h_direct.join().unwrap_or(false),
+            h_matrix.join().unwrap_or_default(),
+        )
+    });
 
     let failed_count = probes.iter().filter(|p| !p.ok).count();
+    let any_loc_blocked_probe = probes
+        .iter()
+        .any(|p| p.note.contains("FAILED_PRECONDITION"));
+    let effective_api_supported = if any_loc_blocked_probe {
+        Some(false)
+    } else {
+        api_supported
+    };
     let ipv6_leak = !proxy.ipv6_addresses.is_empty();
     let tun_active = !proxy.tun_interfaces.is_empty();
-    let restricted = matches!(
+
+    let (location_supported, location_verdict) = explain_antigravity_location(
         egress_country.as_deref(),
-        Some("CN" | "HK" | "MO" | "RU" | "BY")
+        google_geo_country.as_deref(),
+        effective_api_supported,
+        direct_api_blocked,
+        google_sorry,
+        tun_active,
+        ipv6_leak,
     );
+
+    let location_error_code = if location_supported == Some(false) {
+        api_error_code.or_else(|| {
+            Some(
+                "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+                    .to_string(),
+            )
+        })
+    } else {
+        None
+    };
+
+    let restricted = location_supported == Some(false)
+        || egress_country
+            .as_deref()
+            .is_some_and(is_antigravity_restricted_country)
+        || google_geo_country
+            .as_deref()
+            .is_some_and(is_antigravity_restricted_country);
 
     let mut findings = Vec::new();
     if restricted {
+        let perceived = google_geo_country
+            .as_deref()
+            .or(egress_country.as_deref())
+            .map(country_label_zh)
+            .unwrap_or_else(|| "未知受限地区".to_string());
         findings.push(PlainDiagnosis {
-            title: format!(
-                "Google 地区受限风险 ({})",
-                egress_country.as_deref().unwrap_or("未知")
-            ),
-            detail: "CN/HK/MO 出口会导致 Gemini / Antigravity 报 Location Not Supported（俗称“送中”）。".into(),
-            action: "切换至美国/日本/新加坡节点，并确保所有 *.google.com 与 *.googleapis.com 走同一节点。".into(),
+            title: format!("Antigravity 地区不支持 · FAILED_PRECONDITION (400) · 判定位置 {perceived}"),
+            detail: location_verdict.clone(),
+            action: "立即切换至美国/日本/新加坡原生住宅节点（避开香港与被送中的共享机房 IP），开启 TUN 模式并关闭公网 IPv6 后重新检测。".into(),
+            severity: Severity::Critical,
+        });
+    } else if direct_api_blocked && !tun_active {
+        findings.push(PlainDiagnosis {
+            title: "代理节点支持，但本地直连会触发 FAILED_PRECONDITION (400)".into(),
+            detail: location_verdict.clone(),
+            action: "在代理客户端开启 TUN 虚拟网卡接管，确保 Antigravity 客户端 / CLI / gRPC 流量全部走代理而非直连。".into(),
+            severity: Severity::Warning,
+        });
+    }
+
+    if google_sorry {
+        findings.push(PlainDiagnosis {
+            title: "出口 IP 命中 Google /sorry 滥用风控页".into(),
+            detail: "当前共享代理节点 IP 信誉过低，Google 要求人机验证或直接降权拒绝 API 请求。"
+                .into(),
+            action: "更换低负载独享/原生住宅出口节点。".into(),
             severity: Severity::Critical,
         });
     }
+
     if !tun_active {
         findings.push(PlainDiagnosis {
             title: "未检测到 TUN 虚拟网卡接管".into(),
@@ -890,26 +1248,21 @@ pub fn run_gemini_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
             severity: Severity::Warning,
         });
     }
-    if failed_count == 0 && !restricted && tun_active {
+    if failed_count == 0 && !restricted && !google_sorry && tun_active {
         findings.push(PlainDiagnosis {
-            title: "Gemini / Antigravity 12 端点与 TUN 接管正常".into(),
-            detail: format!(
-                "出口 {} ({}) 全部端点可达，TUN ({}) 已生效。",
-                egress_ip.as_deref().unwrap_or("未知"),
-                egress_country.as_deref().unwrap_or("--"),
-                proxy.tun_interfaces.join(", ")
-            ),
-            action: "保持当前分流规则即可。".into(),
+            title: "Gemini / Antigravity 地区前置校验与 12 端点全线正常".into(),
+            detail: location_verdict.clone(),
+            action: "若网络全绿但 Antigravity 仍报 FAILED_PRECONDITION (400)，请检查 Google 账号关联国家/地区（policies.google.com/country-association-form）。".into(),
             severity: Severity::Good,
         });
     }
 
-    let risk_level = if restricted || failed_count >= 4 {
-        "高风险 · 易送中".to_string()
-    } else if !tun_active || ipv6_leak || failed_count > 0 {
-        "中风险 · 建议加固".to_string()
+    let risk_level = if restricted || google_sorry || failed_count >= 4 {
+        "高风险 · 地区不支持 (400)".to_string()
+    } else if !tun_active || ipv6_leak || failed_count > 0 || direct_api_blocked {
+        "中风险 · 存在泄露风险".to_string()
     } else {
-        "低风险 · 稳定".to_string()
+        "低风险 · 地区支持".to_string()
     };
 
     let proxy_export = proxy_url
@@ -917,7 +1270,7 @@ pub fn run_gemini_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
         .map(|p| format!("export HTTPS_PROXY=\"{p}\" HTTP_PROXY=\"{p}\" ALL_PROXY=\"{p}\"\n"))
         .unwrap_or_default();
     let fix_command = format!(
-        "{proxy_export}export NODE_OPTIONS=\"--dns-result-order=ipv4first\"\n# Clash 规则建议将 DOMAIN-SUFFIX,googleapis.com 与 DOMAIN-SUFFIX,google.com 统一指向同地区节点并屏蔽 UDP 443"
+        "{proxy_export}export NODE_OPTIONS=\"--dns-result-order=ipv4first\"\n# Clash 规则建议将 DOMAIN-SUFFIX,googleapis.com、DOMAIN-SUFFIX,google.com、DOMAIN-SUFFIX,antigravity.google 统一指向美/日/新节点，开启 TUN 并屏蔽 UDP 443"
     );
 
     AiDiagReport {
@@ -927,6 +1280,11 @@ pub fn run_gemini_diagnostics(proxy: &ProxyAudit) -> AiDiagReport {
         egress_org,
         egress_country,
         egress_city,
+        google_geo_country,
+        google_geo_source,
+        location_supported,
+        location_error_code,
+        location_verdict: Some(location_verdict),
         risk_level,
         ipv6_leak,
         tun_active,

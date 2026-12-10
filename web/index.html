@@ -210,15 +210,23 @@ function renderPingSvg(samples) {
 function renderAi(elId, r) {
   const el = $(elId);
   if (!r || (!r.last_run && !r.running)) { el.innerHTML = `<p class="muted">点击右上角「立即检测」运行全量端点与出口风控扫描。</p>`; return; }
-  if (r.running) { el.innerHTML = `<p class="info">正在并发探测核心端点与出口归属…</p>`; return; }
-  const rows = (r.probes || []).map((p) => `<tr><td class="mono">${esc(p.host)}</td><td>${esc(p.role)}</td><td><span class="badge ${p.ok?"Good":"Critical"}">${p.ok?"OK":"FAIL"}</span></td><td class="mono">${fmtMs(p.latency_ms)}</td><td>${esc(p.cdn_pop||"--")}</td><td class="muted">${esc(p.note)}</td></tr>`).join("");
-  const findings = (r.findings || []).map((f) => `<div class="row"><div><span class="badge ${esc(f.severity)}">${esc(f.title)}</span><div class="muted">${esc(f.detail)}</div></div></div>`).join("");
+  if (r.running) { el.innerHTML = `<p class="info">正在并发探测核心端点、Google 内部 GeoIP 与 API 地区校验…</p>`; return; }
+  const rows = (r.probes || []).map((p) => `<tr><td class="mono">${esc(p.host)}</td><td>${esc(p.role)}</td><td><span class="badge ${p.ok?"Good":"Critical"}">${p.ok?"OK":(p.note && p.note.includes("FAILED_PRECONDITION")?"400 不支持":"FAIL")}</span></td><td class="mono">${fmtMs(p.latency_ms)}</td><td>${esc(p.cdn_pop||"--")}</td><td class="muted">${esc(p.note)}</td></tr>`).join("");
+  const findings = (r.findings || []).map((f) => `<div class="row"><div><span class="badge ${esc(f.severity)}">${esc(f.title)}</span><div class="muted">${esc(f.detail)}</div><div style="font-size:12px;margin-top:2px;">→ ${esc(f.action||"")}</div></div></div>`).join("");
+  const geoBlock = (r.google_geo_country || r.location_verdict) ? `
+    <div class="card" style="margin-bottom:12px;border-color:${r.location_supported===false?"rgba(239,68,68,.55)":"rgba(56,189,248,.4)"};">
+      <h3>Antigravity / Google 视角 Location 判定 <span class="badge ${r.location_supported===false?"Critical":(r.location_supported===true?"Good":"Info")}">${r.location_supported===false?"FAILED_PRECONDITION (400)":(r.location_supported===true?"API 地区支持":"未完成直测")}</span></h3>
+      <div class="row"><span class="muted">Google 内部 GeoIP (GL)</span><strong class="mono">${esc(r.google_geo_country||"未识别")} ${r.google_geo_source?`(${esc(r.google_geo_source)})`:""}</strong></div>
+      ${r.location_error_code ? `<div class="row"><span class="muted">接口报错</span><span class="crit mono">${esc(r.location_error_code)}</span></div>` : ""}
+      <div style="margin-top:6px;font-size:13px;">${esc(r.location_verdict||"")}</div>
+    </div>` : "";
   el.innerHTML = `
     <div class="grid g3" style="margin-bottom:12px;">
       <div class="card"><h3>出口 IP</h3><strong class="mono">${esc(r.egress_ip||"--")}</strong><div class="muted">${esc(r.egress_country||"--")} · ${esc(r.egress_org||"--")}</div></div>
       <div class="card"><h3>综合风险评级</h3><strong>${esc(r.risk_level)}</strong><div class="muted">TUN: ${r.tun_active?"已接管":"未检测到"} · IPv6: ${r.ipv6_leak?"存在公网":"安全"}</div></div>
       <div class="card"><h3>可达端点</h3><strong class="mono">${(r.probes||[]).filter(p=>p.ok).length} / ${(r.probes||[]).length}</strong></div>
     </div>
+    ${geoBlock}
     ${findings}
     <table style="margin-top:10px;"><thead><tr><th>端点</th><th>作用</th><th>状态</th><th>延迟</th><th>CDN</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>
     ${r.fix_command ? `<pre>${esc(r.fix_command)}</pre>` : ""}`;

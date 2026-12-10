@@ -361,6 +361,16 @@ pub struct AiDiagReport {
     pub egress_org: Option<String>,
     pub egress_country: Option<String>,
     pub egress_city: Option<String>,
+    #[serde(default)]
+    pub google_geo_country: Option<String>,
+    #[serde(default)]
+    pub google_geo_source: Option<String>,
+    #[serde(default)]
+    pub location_supported: Option<bool>,
+    #[serde(default)]
+    pub location_error_code: Option<String>,
+    #[serde(default)]
+    pub location_verdict: Option<String>,
     pub risk_level: String,
     pub ipv6_leak: bool,
     pub tun_active: bool,
