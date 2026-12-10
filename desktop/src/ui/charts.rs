@@ -1824,7 +1824,7 @@ pub fn route_flow_topology_chart(
     mono: SharedString,
     on_select: impl Fn(RouteServiceId, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let on_select = Rc::new(on_select);
+    let on_select: Rc<dyn Fn(RouteServiceId, &mut Window, &mut App)> = Rc::new(on_select);
     let teal: Hsla = rgb(0x2DD4BF).into();
     let indigo: Hsla = rgb(0x8B9CFF).into();
     let zone_fg: Hsla = rgb(0x7D8CA2).into();
@@ -2200,7 +2200,7 @@ pub fn route_flow_topology_chart(
                 .absolute()
                 .left(relative(0.692))
                 .top(relative(0.74))
-                .child(latency_pill(cx_pill_txt, col_cx, mono)),
+                .child(latency_pill(cx_pill_txt, col_cx, mono.clone())),
         )
 }
 
