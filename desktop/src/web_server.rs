@@ -218,6 +218,47 @@ fn handle_client(mut stream: TcpStream, engine: Arc<EngineHandle>) {
             engine.send(WorkerCommand::RunRouteTrace);
             write_json(&mut stream, "200 OK", r#"{"ok":true,"started":true}"#);
         }
+        ("POST", "/api/route/targets") => {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
+                && let Some(host) = v
+                    .get("host")
+                    .or_else(|| v.get("url"))
+                    .and_then(|x| x.as_str())
+                && !host.trim().is_empty()
+            {
+                let name = v
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                engine.send(WorkerCommand::AddRouteTarget {
+                    name,
+                    host_or_url: host.trim().to_string(),
+                });
+                write_json(&mut stream, "200 OK", r#"{"ok":true}"#);
+            } else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"missing host"}"#,
+                );
+            }
+        }
+        ("POST", "/api/route/targets/delete") => {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
+                && let Some(id) = v.get("id").and_then(|x| x.as_str())
+                && !id.trim().is_empty()
+            {
+                engine.send(WorkerCommand::RemoveRouteTarget(id.trim().to_string()));
+                write_json(&mut stream, "200 OK", r#"{"ok":true}"#);
+            } else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"missing id"}"#,
+                );
+            }
+        }
         ("GET", "/api/route") => {
             if query.contains("force=1") {
                 engine.send(WorkerCommand::RunRouteTrace);

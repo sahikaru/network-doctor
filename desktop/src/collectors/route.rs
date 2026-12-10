@@ -1,13 +1,20 @@
-//! End-to-end route topology collector for AI services (Antigravity, Claude, Codex).
+//! End-to-end route topology collector for AI services and custom domains.
 //!
-//! Combines real DNS resolution (detecting Clash/Mihomo Fake-IP `198.18.0.0/15`),
-//! OS native hop-by-hop traceroute, Chinese ISP backbone fingerprinting (CN2 GIA /
-//! 9929 / 163 / 169 / CMI), GeoIP enrichment, and CDN POP IATA coordinate mapping.
+//! Features:
+//! - MTR-grade hop-by-hop stats (`Loss%`, `Sent`, `Avg`, `Best`, `Worst`, up to 26 hops)
+//!   using `mtr -r` when permitted, or unprivileged ICMP multi-probe `traceroute -I -q 3`
+//!   (binding `-i <phys_iface>` on macOS to bypass Clash/Mihomo `utun` interception) / Windows `tracert -d`.
+//! - Domestic China direct GeoIP (`myip.ipip.net/json`) so local city & ISP resolve accurately
+//!   even when Clash Verge TUN mode routes overseas GeoIP services through a proxy node.
+//! - Real UDP DNS A-record lookup fallback when Fake-IP (`198.18.0.0/15`) masks a target's real IP.
+//! - Chinese international backbone fingerprinting (CN2 GIA / 9929 / 163 / 169 / CMI) and
+//!   global CDN POP IATA + origin cluster coordinate mapping.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket};
+use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 
@@ -17,8 +24,7 @@ use crate::collectors::probe::{
     probe_google_geo_location, read_body_prefix, short_transport_error,
 };
 use crate::model::{
-    GeoPoint, ProxyAudit, RouteHop, RouteServiceId, RouteTopologyReport, ServiceRouteSummary,
-    Severity,
+    GeoPoint, ProxyAudit, RouteHop, RouteTarget, RouteTopologyReport, ServiceRouteSummary, Severity,
 };
 
 #[cfg(target_os = "windows")]
@@ -131,6 +137,51 @@ pub(crate) fn iata_pop_geo(code: &str) -> Option<(&'static str, &'static str, f6
     }
 }
 
+/// Lookup `(lat, lon)` for major Chinese cities returned by domestic GeoIP APIs.
+pub(crate) fn cn_city_coords(city: &str) -> Option<(f64, f64)> {
+    let trimmed = city.trim().trim_end_matches('市').trim_end_matches('省');
+    match trimmed {
+        "北京" | "Beijing" => Some((39.90, 116.41)),
+        "上海" | "Shanghai" => Some((31.23, 121.47)),
+        "深圳" | "Shenzhen" => Some((22.54, 114.06)),
+        "广州" | "Guangzhou" => Some((23.13, 113.26)),
+        "杭州" | "Hangzhou" => Some((30.27, 120.15)),
+        "成都" | "Chengdu" => Some((30.57, 104.07)),
+        "武汉" | "Wuhan" => Some((30.59, 114.31)),
+        "南京" | "Nanjing" => Some((32.06, 118.80)),
+        "西安" | "Xi'an" | "Xian" => Some((34.34, 108.94)),
+        "重庆" | "Chongqing" => Some((29.56, 106.55)),
+        "天津" | "Tianjin" => Some((39.08, 117.20)),
+        "苏州" | "Suzhou" => Some((31.30, 120.59)),
+        "厦门" | "Xiamen" => Some((24.48, 118.09)),
+        "长沙" | "Changsha" => Some((28.23, 112.94)),
+        "郑州" | "Zhengzhou" => Some((34.75, 113.62)),
+        "青岛" | "Qingdao" => Some((36.07, 120.38)),
+        "大连" | "Dalian" => Some((38.91, 121.61)),
+        "沈阳" | "Shenyang" => Some((41.80, 123.43)),
+        "哈尔滨" | "Harbin" => Some((45.80, 126.53)),
+        "济南" | "Jinan" => Some((36.65, 117.12)),
+        "福州" | "Fuzhou" => Some((26.07, 119.30)),
+        "合肥" | "Hefei" => Some((31.82, 117.23)),
+        "昆明" | "Kunming" => Some((25.04, 102.71)),
+        "贵阳" | "Guiyang" => Some((26.65, 106.63)),
+        "南宁" | "Nanning" => Some((22.82, 108.37)),
+        "海口" | "Haikou" => Some((20.04, 110.20)),
+        "兰州" | "Lanzhou" => Some((36.06, 103.83)),
+        "乌鲁木齐" | "Urumqi" => Some((43.82, 87.62)),
+        "太原" | "Taiyuan" => Some((37.87, 112.55)),
+        "石家庄" | "Shijiazhuang" => Some((38.04, 114.51)),
+        "长春" | "Changchun" => Some((43.82, 125.32)),
+        "南昌" | "Nanchang" => Some((28.68, 115.86)),
+        "珠海" | "Zhuhai" => Some((22.27, 113.58)),
+        "东莞" | "Dongguan" => Some((23.02, 113.75)),
+        "佛山" | "Foshan" => Some((23.02, 113.12)),
+        "无锡" | "Wuxi" => Some((31.49, 120.31)),
+        "宁波" | "Ningbo" => Some((29.87, 121.54)),
+        _ => None,
+    }
+}
+
 /// Fallback geographic centroid when only a 2-letter ISO country code is available.
 pub(crate) fn country_centroid(code: &str) -> Option<(&'static str, f64, f64)> {
     match code.trim().to_ascii_uppercase().as_str() {
@@ -156,7 +207,147 @@ pub(crate) fn country_centroid(code: &str) -> Option<(&'static str, f64, f64)> {
     }
 }
 
-/// Parse macOS `traceroute -n` and Windows `tracert -d` output into structured hops.
+/// Parse `https://myip.ipip.net/json` response into a real local `GeoPoint`.
+/// Example: `{"ret":"ok","data":{"ip":"103.37.140.45","location":["中国","北京","北京","meituan.com","联通/电信"]}}`
+pub(crate) fn parse_ipip_local_geo(raw: &str) -> Option<GeoPoint> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if val.get("ret").and_then(|v| v.as_str()) != Some("ok") {
+        return None;
+    }
+    let data = val.get("data")?;
+    let ip = data.get("ip").and_then(|v| v.as_str()).map(str::to_string);
+    let locs: Vec<&str> = data
+        .get("location")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let country_raw = locs.first().copied().unwrap_or("");
+    let province = locs.get(1).copied().unwrap_or("").trim();
+    let city_raw = locs.get(2).copied().unwrap_or("").trim();
+    let org_raw = locs.get(3).copied().unwrap_or("").trim();
+    let isp_raw = locs.get(4).copied().unwrap_or("").trim();
+
+    let city_name = if !city_raw.is_empty() {
+        city_raw
+    } else if !province.is_empty() {
+        province
+    } else {
+        country_raw
+    };
+    let country_code = if country_raw.contains("中国") || country_raw.eq_ignore_ascii_case("CN") {
+        if province.contains("香港") {
+            "HK"
+        } else if province.contains("台湾") {
+            "TW"
+        } else if province.contains("澳门") {
+            "MO"
+        } else {
+            "CN"
+        }
+    } else {
+        "CN"
+    };
+
+    let (lat, lon) = cn_city_coords(city_name)
+        .or_else(|| cn_city_coords(province))
+        .or_else(|| country_centroid(country_code).map(|(_, la, lo)| (la, lo)))
+        .map(|(la, lo)| (Some(la), Some(lo)))
+        .unwrap_or((None, None));
+
+    let isp_combined = match (isp_raw.is_empty(), org_raw.is_empty()) {
+        (false, false) => Some(format!("{isp_raw} · {org_raw}")),
+        (false, true) => Some(isp_raw.to_string()),
+        (true, false) => Some(org_raw.to_string()),
+        (true, true) => None,
+    };
+
+    Some(GeoPoint {
+        ip,
+        country: Some(country_code.to_string()),
+        city: (!city_name.is_empty()).then(|| city_name.to_string()),
+        isp: isp_combined,
+        asn: None,
+        lat,
+        lon,
+    })
+}
+
+/// Parse `mtr -r -n -w` report lines into MTR-grade `RouteHop` entries.
+/// Example line: `  3.|-- 59.43.187.22    0.0%     4   18.4  18.9  18.1  19.8   0.6`
+pub(crate) fn parse_mtr_report(raw: &str) -> Vec<RouteHop> {
+    let mut hops = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some((left, right)) = trimmed.split_once("|--") else {
+            continue;
+        };
+        let hop_str = left.trim().trim_end_matches('.');
+        let Ok(hop_num) = hop_str.parse::<u8>() else {
+            continue;
+        };
+        if hop_num == 0 || hop_num > 64 {
+            continue;
+        }
+        let cols: Vec<&str> = right.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let host_tok = cols[0];
+        let ip = if host_tok.parse::<Ipv4Addr>().is_ok() {
+            Some(host_tok.to_string())
+        } else {
+            None
+        };
+        let loss_pct = cols[1]
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+        let sent = cols[2].parse::<u8>().unwrap_or(0);
+        // Columns: [0]=Host [1]=Loss% [2]=Snt [3]=Last [4]=Avg [5]=Best [6]=Wrst
+        let avg_ms = if ip.is_some() {
+            parse_positive_ms(cols[4])
+        } else {
+            None
+        };
+        let best_ms = if ip.is_some() {
+            parse_positive_ms(cols[5])
+        } else {
+            None
+        };
+        let worst_ms = if ip.is_some() {
+            parse_positive_ms(cols[6])
+        } else {
+            None
+        };
+
+        let (is_private, is_fake_ip, carrier_tag) = ip
+            .as_deref()
+            .map(classify_hop_ip)
+            .unwrap_or((false, false, None));
+
+        hops.push(RouteHop {
+            hop: hop_num,
+            ip,
+            rtt_ms: avg_ms,
+            loss_pct,
+            sent,
+            best_ms,
+            worst_ms,
+            city: None,
+            country: None,
+            asn: None,
+            carrier_tag: carrier_tag.map(str::to_string),
+            is_private,
+            is_fake_ip,
+        });
+    }
+    trim_trailing_timeouts(hops)
+}
+
+/// Parse macOS `traceroute -I -n -q 3` and Windows `tracert -d` output into MTR-grade hops
+/// (computing real `Loss%`, `Sent`, `Avg`, `Best`, and `Worst` across all probes on each line).
 pub(crate) fn parse_traceroute_output(raw: &str) -> Vec<RouteHop> {
     let mut hops = Vec::new();
     for line in raw.lines() {
@@ -190,34 +381,47 @@ pub(crate) fn parse_traceroute_output(raw: &str) -> Vec<RouteHop> {
             }
         }
 
-        // Parse first RTT value in milliseconds (supports `12.3 ms`, `<1 ms`, `12ms`)
-        let mut rtt_ms: Option<f64> = None;
-        let mut i = 0usize;
-        while i < rest.len() {
-            let tok = rest[i];
-            if tok == "<1"
-                && rest
-                    .get(i + 1)
-                    .is_some_and(|n| n.eq_ignore_ascii_case("ms"))
-            {
-                rtt_ms = Some(0.5);
-                break;
+        // Collect ALL RTT samples + '*' probe losses on this hop line
+        let mut rtts: Vec<f64> = Vec::new();
+        let mut star_count: u8 = 0;
+        for (i, &tok) in rest.iter().enumerate() {
+            if tok == "*" {
+                star_count = star_count.saturating_add(1);
+                continue;
             }
-            if let Some(num) = tok.strip_suffix("ms")
-                && let Some(v) = parse_positive_ms(num)
-            {
-                rtt_ms = Some(v);
-                break;
-            } else if rest
+            let next_is_ms = rest
                 .get(i + 1)
-                .is_some_and(|n| n.eq_ignore_ascii_case("ms"))
-                && let Some(v) = parse_positive_ms(tok)
-            {
-                rtt_ms = Some(v);
-                break;
+                .is_some_and(|n| n.eq_ignore_ascii_case("ms"));
+            let parsed = if tok == "<1" && next_is_ms {
+                Some(0.5)
+            } else if let Some(num) = tok.strip_suffix("ms") {
+                parse_positive_ms(num)
+            } else if next_is_ms {
+                parse_positive_ms(tok)
+            } else {
+                None
+            };
+            if let Some(v) = parsed {
+                rtts.push(v);
             }
-            i += 1;
         }
+
+        let recv_count = rtts.len().min(u8::MAX as usize) as u8;
+        let sent = recv_count.saturating_add(star_count).max(1);
+        let loss_pct = if recv_count == 0 {
+            Some(100.0)
+        } else {
+            Some(((sent.saturating_sub(recv_count) as f64) / (sent as f64)) * 100.0)
+        };
+        let (avg_ms, best_ms, worst_ms) = if rtts.is_empty() {
+            (None, None, None)
+        } else {
+            let sum: f64 = rtts.iter().sum();
+            let avg = sum / (rtts.len() as f64);
+            let best = rtts.iter().copied().fold(f64::INFINITY, f64::min);
+            let worst = rtts.iter().copied().fold(0.0f64, f64::max);
+            (Some(avg), Some(best), Some(worst))
+        };
 
         let (is_private, is_fake_ip, carrier_tag) = found_ip
             .as_deref()
@@ -227,7 +431,11 @@ pub(crate) fn parse_traceroute_output(raw: &str) -> Vec<RouteHop> {
         hops.push(RouteHop {
             hop: hop_num,
             ip: found_ip,
-            rtt_ms,
+            rtt_ms: avg_ms,
+            loss_pct,
+            sent,
+            best_ms,
+            worst_ms,
             city: None,
             country: None,
             asn: None,
@@ -235,6 +443,15 @@ pub(crate) fn parse_traceroute_output(raw: &str) -> Vec<RouteHop> {
             is_private,
             is_fake_ip,
         });
+    }
+    trim_trailing_timeouts(hops)
+}
+
+fn trim_trailing_timeouts(mut hops: Vec<RouteHop>) -> Vec<RouteHop> {
+    if let Some(last_live) = hops.iter().rposition(|h| h.ip.is_some()) {
+        // Keep at most 1 trailing timeout row after the last responsive hop so tables stay concise
+        let keep = (last_live + 2).min(hops.len());
+        hops.truncate(keep);
     }
     hops
 }
@@ -278,29 +495,89 @@ pub(crate) fn summarize_backbone_tag(
     }
 }
 
-fn run_traceroute(target: &str) -> Vec<RouteHop> {
-    #[cfg(target_os = "macos")]
-    let output = Command::new("/usr/sbin/traceroute")
-        .args(["-n", "-q", "1", "-w", "1", "-m", "14", target])
-        .output();
+fn find_mtr_binary() -> Option<&'static str> {
+    [
+        "/opt/homebrew/sbin/mtr",
+        "/usr/local/sbin/mtr",
+        "/usr/sbin/mtr",
+        "/usr/bin/mtr",
+    ]
+    .into_iter()
+    .find(|&candidate| Path::new(candidate).exists())
+}
 
+/// Run MTR (when permitted) or multi-probe ICMP traceroute (up to 26 hops, 3 probes/hop).
+/// On macOS, passing `bypass_iface` (e.g. `en0`) binds `-i en0` so physical router hops are
+/// revealed even when Clash Verge / Mihomo TUN (`utun0`) is active.
+fn run_mtr_or_trace(target: &str, bypass_iface: Option<&str>) -> (Vec<RouteHop>, String) {
+    // Tier 1: Try native `mtr` report mode if installed AND permitted without sudo
+    if bypass_iface.is_none()
+        && let Some(mtr_bin) = find_mtr_binary()
+        && let Ok(out) = Command::new(mtr_bin)
+            .args(["-r", "-n", "-c", "3", "-m", "26", "-w", target])
+            .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let hops = parse_mtr_report(&text);
+        if !hops.is_empty() {
+            return (hops, "mtr (ICMP ×3 · 最多 26 跳)".to_string());
+        }
+    }
+
+    // Tier 2: macOS setuid ICMP multi-probe traceroute (MTR-grade Loss%/Avg/Best/Worst without sudo!)
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = vec!["-I", "-n", "-q", "3", "-w", "1", "-m", "24"];
+        let engine_label = if let Some(iface) = bypass_iface {
+            args.push("-i");
+            args.push(iface);
+            format!("ICMP 穿透 ({iface} · ×3 探针 · 24 跳)")
+        } else {
+            "ICMP MTR 模式 (×3 探针 · 24 跳)".to_string()
+        };
+        args.push(target);
+
+        if let Ok(out) = Command::new("/usr/sbin/traceroute").args(&args).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let hops = parse_traceroute_output(&text);
+            if !hops.is_empty() {
+                return (hops, engine_label);
+            }
+        }
+        (Vec::new(), engine_label)
+    }
+
+    // Tier 3: Windows native ICMP tracert (3 probes/hop)
     #[cfg(target_os = "windows")]
-    let output = Command::new("tracert")
-        .args(["-d", "-h", "14", "-w", "600", target])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    {
+        let _ = bypass_iface;
+        let engine_label = "Windows tracert (ICMP ×3 · 24 跳)".to_string();
+        if let Ok(out) = Command::new("tracert")
+            .args(["-d", "-h", "24", "-w", "700", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let hops = parse_traceroute_output(&text);
+            return (hops, engine_label);
+        }
+        (Vec::new(), engine_label)
+    }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let output = Command::new("traceroute")
-        .args(["-n", "-q", "1", "-w", "1", "-m", "14", target])
-        .output();
-
-    match output {
-        Ok(out) => {
+    {
+        let _ = bypass_iface;
+        let engine_label = "traceroute (×3 探针 · 24 跳)".to_string();
+        if let Ok(out) = Command::new("traceroute")
+            .args(["-n", "-q", "3", "-w", "1", "-m", "24", target])
+            .output()
+        {
             let text = String::from_utf8_lossy(&out.stdout);
-            parse_traceroute_output(&text)
+            let hops = parse_traceroute_output(&text);
+            return (hops, engine_label);
         }
-        Err(_) => Vec::new(),
+        (Vec::new(), engine_label)
     }
 }
 
@@ -315,6 +592,94 @@ fn resolve_first_ipv4(host: &str) -> Option<String> {
             IpAddr::V4(v4) => Some(v4.to_string()),
             IpAddr::V6(_) => None,
         })
+}
+
+/// Minimal zero-dependency UDP DNS A-record query to discover a host's real public IPv4
+/// even when Clash/Mihomo TUN Fake-IP returns `198.18.x.x` from system DNS.
+fn resolve_real_ipv4_via_udp(host: &str, dns_server: &str) -> Option<String> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&[
+        0x4e, 0x44, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(800)));
+    sock.send_to(&pkt, format!("{dns_server}:53")).ok()?;
+
+    let mut resp = [0u8; 512];
+    let n = sock.recv(&mut resp).ok()?;
+    if n < 12 {
+        return None;
+    }
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    if ancount == 0 {
+        return None;
+    }
+
+    // Skip question section
+    let mut pos = 12usize;
+    while pos < n && resp[pos] != 0 {
+        let len = resp[pos] as usize;
+        pos = pos.saturating_add(len + 1);
+    }
+    pos = pos.saturating_add(5); // null + qtype(2) + qclass(2)
+
+    for _ in 0..ancount {
+        if pos >= n {
+            break;
+        }
+        // Name (either pointer 0xC0xx or labels)
+        if (resp[pos] & 0xC0) == 0xC0 {
+            pos = pos.saturating_add(2);
+        } else {
+            while pos < n && resp[pos] != 0 {
+                pos = pos.saturating_add(resp[pos] as usize + 1);
+            }
+            pos = pos.saturating_add(1);
+        }
+        if pos + 10 > n {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > n {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]);
+            let s = ip.to_string();
+            if !classify_hop_ip(&s).1 {
+                return Some(s);
+            }
+        }
+        pos += rdlen;
+    }
+    None
+}
+
+/// Fetch real domestic Chinese local GeoIP (routed DIRECT even when Clash Verge TUN is active).
+fn fetch_domestic_local_geo() -> Option<GeoPoint> {
+    let agent = build_agent(None, 4);
+    if let Ok(resp) = agent
+        .get("https://myip.ipip.net/json")
+        .set("User-Agent", "NetworkDoctor-GeoProbe/0.3")
+        .call()
+        && let Ok(raw) = resp.into_string()
+        && let Some(geo) = parse_ipip_local_geo(&raw)
+    {
+        return Some(geo);
+    }
+    None
 }
 
 fn fetch_geo_point(proxy_url: Option<&str>) -> GeoPoint {
@@ -495,19 +860,57 @@ fn enrich_hops(hops: &mut [RouteHop], geo_map: &HashMap<String, GeoPoint>) {
     }
 }
 
-fn probe_single_service(
-    id: RouteServiceId,
+fn is_colocated(la1: f64, lo1: f64, la2: f64, lo2: f64) -> bool {
+    (la1 - la2).abs() < 3.5 && (lo1 - lo2).abs() < 3.5
+}
+
+/// Default origin cluster coordinates for well-known services when Anycast CDN POP
+/// terminates in the exact same city as the user's proxy egress (preventing zero-length arcs).
+fn known_origin_cluster(id: &str, host: &str) -> (&'static str, &'static str, f64, f64) {
+    let h = host.to_ascii_lowercase();
+    if id == "antigravity" || h.contains("google") || h.contains("antigravity") {
+        ("美西 · 圣何塞 Google", "US", 37.39, -122.08)
+    } else if id == "claude" || h.contains("anthropic") || h.contains("claude") {
+        ("美西 · 旧金山 Anthropic", "US", 37.77, -122.42)
+    } else if id == "codex" || h.contains("openai") || h.contains("chatgpt") {
+        ("美中 · 达拉斯 OpenAI", "US", 32.78, -96.80)
+    } else if h.contains("github") {
+        ("美东 · 阿什本 GitHub", "US", 39.04, -77.49)
+    } else if h.contains("cursor") {
+        ("美西 · 西雅图 Cursor", "US", 47.61, -122.33)
+    } else if h.contains("cloudflare") {
+        ("美西 · 洛杉矶 Cloudflare", "US", 34.05, -118.24)
+    } else {
+        ("美西 · 圣何塞源站", "US", 37.34, -121.89)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_single_target(
+    target: &RouteTarget,
     proxy_url: Option<&str>,
     tun_iface: Option<&str>,
+    phys_iface: Option<&str>,
     google_gl: Option<&str>,
     egress_geo: &GeoPoint,
-) -> ServiceRouteSummary {
-    let host = id.primary_host();
-    let url = id.probe_url();
-    let resolved_ip = resolve_first_ipv4(host);
-    let is_fake_ip = resolved_ip
+) -> (ServiceRouteSummary, Option<String>) {
+    let host = target.host.as_str();
+    let url = target.url.as_str();
+    let is_antigravity = target.id == "antigravity";
+
+    let sys_resolved = resolve_first_ipv4(host);
+    let is_fake_ip = sys_resolved
         .as_deref()
         .is_some_and(|ip| classify_hop_ip(ip).1);
+
+    // If system DNS returned Clash Fake-IP (198.18.x.x), also look up the real public IPv4 via UDP DNS
+    // so we can run a real multi-hop physical MTR trace and enrich the actual target IP GeoIP!
+    let real_ip = if is_fake_ip {
+        resolve_real_ipv4_via_udp(host, "223.5.5.5")
+            .or_else(|| resolve_real_ipv4_via_udp(host, "8.8.8.8"))
+    } else {
+        sys_resolved.clone()
+    };
 
     let via_mode = if is_fake_ip {
         if let Some(tun) = tun_iface {
@@ -531,7 +934,7 @@ fn probe_single_service(
     let start = Instant::now();
     let res = agent
         .get(url)
-        .set("User-Agent", "NetworkDoctor-RouteProbe/0.2")
+        .set("User-Agent", "NetworkDoctor-RouteProbe/0.3")
         .call();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -540,7 +943,7 @@ fn probe_single_service(
             let status = resp.status();
             let pop = extract_cdn_pop(&resp);
             let sorry = is_google_sorry_location(resp.get_url());
-            let body = if id == RouteServiceId::Antigravity && status == 400 {
+            let body = if is_antigravity && status == 400 {
                 read_body_prefix(resp, 4 * 1024)
             } else {
                 String::new()
@@ -563,7 +966,7 @@ fn probe_single_service(
                 || resp
                     .header("location")
                     .is_some_and(is_google_sorry_location);
-            let body = if matches!(code, 400 | 403) && id == RouteServiceId::Antigravity {
+            let body = if matches!(code, 400 | 403) && is_antigravity {
                 read_body_prefix(resp, 4 * 1024)
             } else {
                 String::new()
@@ -605,83 +1008,90 @@ fn probe_single_service(
         None
     };
 
-    // Run hop-by-hop trace for this service (if Fake-IP, record explicit TUN capture hop instead of pointless 14-hop timeout)
-    let hops = if is_fake_ip {
-        vec![RouteHop {
-            hop: 1,
-            ip: resolved_ip.clone(),
-            rtt_ms: Some(0.5),
-            city: Some("本机虚拟网卡".to_string()),
-            country: None,
-            asn: Some(
-                tun_iface
-                    .map(|t| format!("Clash/Mihomo TUN ({t})"))
-                    .unwrap_or_else(|| "TUN Fake-IP 引擎".to_string()),
-            ),
-            carrier_tag: Some("TUN Fake-IP".to_string()),
-            is_private: false,
-            is_fake_ip: true,
-        }]
+    // Run MTR-grade multi-probe hop trace for this target!
+    // If Fake-IP is active and we resolved a real IP, trace the real IP over `phys_iface` (bypassing `utun`)
+    // so the user sees actual 10–24 hop ISP + backbone routing instead of a single Fake-IP stub!
+    let trace_target = real_ip.as_deref().unwrap_or(host);
+    let bypass = if tun_iface.is_some() || is_fake_ip {
+        phys_iface
     } else {
-        run_traceroute(host)
+        None
+    };
+    let (hops, trace_engine) = if is_fake_ip && real_ip.is_none() {
+        (
+            vec![RouteHop {
+                hop: 1,
+                ip: sys_resolved.clone(),
+                rtt_ms: Some(0.5),
+                loss_pct: Some(0.0),
+                sent: 3,
+                best_ms: Some(0.5),
+                worst_ms: Some(0.5),
+                city: Some("本机虚拟网卡".to_string()),
+                country: None,
+                asn: Some(
+                    tun_iface
+                        .map(|t| format!("Clash/Mihomo TUN ({t})"))
+                        .unwrap_or_else(|| "TUN Fake-IP 引擎".to_string()),
+                ),
+                carrier_tag: Some("TUN Fake-IP".to_string()),
+                is_private: false,
+                is_fake_ip: true,
+            }],
+            "TUN Fake-IP 拦截".to_string(),
+        )
+    } else {
+        run_mtr_or_trace(trace_target, bypass)
     };
 
-    // Resolve edge POP geographic coordinates (IATA POP > egress city > service primary US West POP)
-    let (edge_city, edge_country, edge_lat, edge_lon) = cdn_pop
+    // Compute map destination coordinates:
+    // 1. Prefer CDN POP IATA if it is geographically distinct from the egress hub (real cross-region hop)
+    // 2. If Anycast CDN POP terminates in the exact same city as the egress hub (e.g. TW egress + CF-TPE),
+    //    show the real origin cluster so the global map illustrates the complete trans-Pacific backhaul!
+    let pop_geo = cdn_pop
         .as_deref()
         .and_then(extract_iata_from_pop)
-        .and_then(|iata| iata_pop_geo(&iata))
-        .map(|(city, cc, la, lo)| {
-            (
-                Some(city.to_string()),
-                Some(cc.to_string()),
-                Some(la),
-                Some(lo),
-            )
-        })
-        .unwrap_or_else(|| match id {
-            RouteServiceId::Antigravity => {
-                // Google CloudCode / Gemini API Anycast terminates near egress region or US West (Mountain View/SJC)
-                if let (Some(c), Some(cc), Some(la), Some(lo)) = (
-                    egress_geo.city.clone(),
-                    egress_geo.country.clone(),
-                    egress_geo.lat,
-                    egress_geo.lon,
-                ) && !is_antigravity_restricted_country(&cc)
-                {
-                    (
-                        Some(format!("{c} Google Edge")),
-                        Some(cc),
-                        Some(la),
-                        Some(lo),
-                    )
-                } else {
-                    (
-                        Some("圣何塞 Google Edge".to_string()),
-                        Some("US".to_string()),
-                        Some(37.39),
-                        Some(-122.08),
-                    )
-                }
-            }
-            RouteServiceId::Claude => (
-                Some("美西 Anthropic Edge".to_string()),
-                Some("US".to_string()),
-                Some(37.77),
-                Some(-122.42),
-            ),
-            RouteServiceId::Codex => (
-                Some("美西 OpenAI Edge".to_string()),
-                Some("US".to_string()),
-                Some(37.77),
-                Some(-122.42),
-            ),
-        });
+        .and_then(|iata| iata_pop_geo(&iata));
 
-    let restricted_egress = egress_geo
-        .country
-        .as_deref()
-        .is_some_and(is_antigravity_restricted_country);
+    let (edge_city, edge_country, edge_lat, edge_lon) = match pop_geo {
+        Some((city, cc, la, lo)) => {
+            let same_as_egress = egress_geo
+                .lat
+                .zip(egress_geo.lon)
+                .is_some_and(|(ela, elo)| is_colocated(la, lo, ela, elo));
+            if same_as_egress {
+                let (orig_city, orig_cc, ola, olo) = known_origin_cluster(&target.id, host);
+                (
+                    Some(format!("{orig_city} (经 {city} 边缘)")),
+                    Some(orig_cc.to_string()),
+                    Some(ola),
+                    Some(olo),
+                )
+            } else {
+                (
+                    Some(city.to_string()),
+                    Some(cc.to_string()),
+                    Some(la),
+                    Some(lo),
+                )
+            }
+        }
+        None => {
+            let (orig_city, orig_cc, ola, olo) = known_origin_cluster(&target.id, host);
+            (
+                Some(orig_city.to_string()),
+                Some(orig_cc.to_string()),
+                Some(ola),
+                Some(olo),
+            )
+        }
+    };
+
+    let restricted_egress = (is_antigravity || target.id == "claude" || target.id == "codex")
+        && egress_geo
+            .country
+            .as_deref()
+            .is_some_and(is_antigravity_restricted_country);
 
     let (severity, verdict) = if loc_blocked {
         (
@@ -733,72 +1143,93 @@ fn probe_single_service(
         )
     };
 
-    ServiceRouteSummary {
-        id,
-        name: id.label().to_string(),
-        host: host.to_string(),
-        resolved_ip,
-        is_fake_ip,
-        via_mode,
-        ok,
-        status_code,
-        total_ms,
-        direct_ms,
-        cdn_pop,
-        edge_city,
-        edge_country,
-        edge_lat,
-        edge_lon,
-        google_gl: if id == RouteServiceId::Antigravity {
-            google_gl.map(str::to_string)
-        } else {
-            None
+    let display_ip = match (&sys_resolved, &real_ip) {
+        (Some(fake), Some(real)) if is_fake_ip && fake != real => Some(format!("{fake} → {real}")),
+        (Some(ip), _) => Some(ip.clone()),
+        (None, Some(real)) => Some(real.clone()),
+        (None, None) => None,
+    };
+
+    (
+        ServiceRouteSummary {
+            id: target.id.clone(),
+            builtin: target.builtin,
+            name: target.name.clone(),
+            host: target.host.clone(),
+            resolved_ip: display_ip,
+            is_fake_ip,
+            via_mode,
+            ok,
+            status_code,
+            total_ms,
+            direct_ms,
+            cdn_pop,
+            edge_city,
+            edge_country,
+            edge_lat,
+            edge_lon,
+            google_gl: if is_antigravity {
+                google_gl.map(str::to_string)
+            } else {
+                None
+            },
+            verdict,
+            severity,
+            trace_engine,
+            hops,
         },
-        verdict,
-        severity,
-        hops,
-    }
+        real_ip,
+    )
 }
 
-/// Collect end-to-end route topology across Antigravity, Claude, and Codex concurrently.
+/// Collect end-to-end route topology across built-in AI services and user-added custom domains.
 pub fn collect_route_topology(
     proxy: &ProxyAudit,
     _gateway_ip: Option<&str>,
+    phys_iface: Option<&str>,
+    targets: &[RouteTarget],
 ) -> RouteTopologyReport {
     let proxy_url = active_proxy_url(proxy);
     let tun_iface = proxy.tun_interfaces.first().map(String::as_str);
 
-    // Phase 1: Parallel egress GeoIP, direct GeoIP, Google GL, and physical underlay traceroute
-    let (egress_geo, direct_geo, google_gl, mut underlay_hops) = std::thread::scope(|s| {
-        let p_ref = proxy_url.as_deref();
-        let h_egress = s.spawn(move || fetch_geo_point(p_ref));
-        let h_direct = s.spawn(move || {
-            if p_ref.is_some() {
-                fetch_geo_point(None)
+    // Phase 1: Parallel egress GeoIP, domestic local direct GeoIP, Google GL, and physical underlay MTR trace
+    let (egress_geo, domestic_geo, direct_geo, google_gl, (mut underlay_hops, trace_engine)) =
+        std::thread::scope(|s| {
+            let p_ref = proxy_url.as_deref();
+            let h_egress = s.spawn(move || fetch_geo_point(p_ref));
+            let h_domestic = s.spawn(fetch_domestic_local_geo);
+            let h_direct = s.spawn(move || {
+                if p_ref.is_some() {
+                    fetch_geo_point(None)
+                } else {
+                    GeoPoint::default()
+                }
+            });
+            let h_gl = s.spawn(move || probe_google_geo_location(p_ref).0);
+            // Trace to 1.1.1.1 over physical interface (bypassing Clash utun) to expose real ISP & international border hops!
+            let bypass = if tun_iface.is_some() {
+                phys_iface
             } else {
-                GeoPoint::default()
-            }
+                None
+            };
+            let h_trace = s.spawn(move || run_mtr_or_trace("1.1.1.1", bypass));
+
+            (
+                h_egress.join().unwrap_or_default(),
+                h_domestic.join().ok().flatten(),
+                h_direct.join().unwrap_or_default(),
+                h_gl.join().ok().flatten(),
+                h_trace
+                    .join()
+                    .unwrap_or_else(|_| (Vec::new(), "traceroute".to_string())),
+            )
         });
-        let h_gl = s.spawn(move || probe_google_geo_location(p_ref).0);
-        // Trace to a reliable domestic DNS (223.5.5.5) when TUN is on to reveal local ISP underlay,
-        // or 1.1.1.1 when direct/HTTP-proxy to reveal international border carrier (CN2 GIA / 9929 / 163 / CMI).
-        let underlay_target = if tun_iface.is_some() {
-            "223.5.5.5"
-        } else {
-            "1.1.1.1"
-        };
-        let h_trace = s.spawn(move || run_traceroute(underlay_target));
 
-        (
-            h_egress.join().unwrap_or_default(),
-            h_direct.join().unwrap_or_default(),
-            h_gl.join().ok().flatten(),
-            h_trace.join().unwrap_or_default(),
-        )
-    });
-
-    // Derive local_geo (if direct_geo differs from egress, use it; otherwise default to China local origin label)
-    let local_geo = if direct_geo.ip.is_some() && direct_geo.ip != egress_geo.ip {
+    // Derive real local_geo: prefer domestic direct GeoIP (accurate even under Clash TUN!),
+    // then direct overseas GeoIP if distinct from proxy egress, then graceful fallback.
+    let local_geo = if let Some(dom) = domestic_geo {
+        dom
+    } else if direct_geo.ip.is_some() && direct_geo.ip != egress_geo.ip {
         direct_geo
     } else if egress_geo.country.as_deref() == Some("CN") {
         egress_geo.clone()
@@ -818,26 +1249,40 @@ pub fn collect_route_topology(
         }
     };
 
-    // Phase 2: Probe Antigravity, Claude, and Codex concurrently
-    let mut services: Vec<ServiceRouteSummary> = std::thread::scope(|s| {
+    // Phase 2: Probe all targets (Antigravity, Claude, Codex + user custom domains) concurrently
+    let target_results: Vec<(ServiceRouteSummary, Option<String>)> = std::thread::scope(|s| {
         let p_ref = proxy_url.as_deref();
         let gl_ref = google_gl.as_deref();
         let eg_ref = &egress_geo;
-        let handles: Vec<_> = RouteServiceId::all()
-            .into_iter()
-            .map(|id| s.spawn(move || probe_single_service(id, p_ref, tun_iface, gl_ref, eg_ref)))
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|t| {
+                s.spawn(move || {
+                    probe_single_target(t, p_ref, tun_iface, phys_iface, gl_ref, eg_ref)
+                })
+            })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
 
-    // Phase 3: Batch-enrich all discovered public hop IPs in one fast request
+    let mut services: Vec<ServiceRouteSummary> = Vec::with_capacity(target_results.len());
+    let mut service_real_ips: Vec<Option<String>> = Vec::with_capacity(target_results.len());
+    for (svc, rip) in target_results {
+        services.push(svc);
+        service_real_ips.push(rip);
+    }
+
+    // Phase 3: Batch-enrich all discovered public hop IPs + custom target real IPs in one fast request
     let mut hop_ips = Vec::new();
     for h in &underlay_hops {
         if let Some(ref ip) = h.ip {
             hop_ips.push(ip.clone());
         }
     }
-    for svc in &services {
+    for (svc, rip) in services.iter().zip(service_real_ips.iter()) {
+        if let Some(ip) = rip {
+            hop_ips.push(ip.clone());
+        }
         for h in &svc.hops {
             if let Some(ref ip) = h.ip {
                 hop_ips.push(ip.clone());
@@ -846,26 +1291,33 @@ pub fn collect_route_topology(
     }
     let geo_map = batch_enrich_geo(&hop_ips, proxy_url.as_deref());
     enrich_hops(&mut underlay_hops, &geo_map);
-    for svc in &mut services {
+    for (svc, rip) in services.iter_mut().zip(service_real_ips.iter()) {
         enrich_hops(&mut svc.hops, &geo_map);
-        // If service resolved to a real public IP and GeoIP gave exact coords without an IATA POP, refine edge coords
-        if svc
-            .cdn_pop
-            .as_deref()
-            .and_then(extract_iata_from_pop)
-            .is_none()
-            && let Some(ref ip) = svc.resolved_ip
+        // For custom targets without an IATA POP, refine destination coords from real IP GeoIP (if not colocated with egress)
+        if !svc.builtin
+            && svc
+                .cdn_pop
+                .as_deref()
+                .and_then(extract_iata_from_pop)
+                .is_none()
+            && let Some(ip) = rip
             && let Some(g) = geo_map.get(ip)
             && let (Some(la), Some(lo)) = (g.lat, g.lon)
         {
-            if let Some(ref c) = g.city {
-                svc.edge_city = Some(c.clone());
+            let same_as_egress = egress_geo
+                .lat
+                .zip(egress_geo.lon)
+                .is_some_and(|(ela, elo)| is_colocated(la, lo, ela, elo));
+            if !same_as_egress {
+                if let Some(ref c) = g.city {
+                    svc.edge_city = Some(c.clone());
+                }
+                if let Some(ref cc) = g.country {
+                    svc.edge_country = Some(cc.clone());
+                }
+                svc.edge_lat = Some(la);
+                svc.edge_lon = Some(lo);
             }
-            if let Some(ref cc) = g.country {
-                svc.edge_country = Some(cc.clone());
-            }
-            svc.edge_lat = Some(la);
-            svc.edge_lon = Some(lo);
         }
     }
 
@@ -895,6 +1347,7 @@ pub fn collect_route_topology(
         egress_geo,
         proxy_mode,
         backbone_tag,
+        trace_engine,
         underlay_hops,
         services,
     }

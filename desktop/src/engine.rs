@@ -8,8 +8,8 @@ use chrono::Local;
 use crate::collectors::{probe, route, system, wifi};
 use crate::diagnostics::{compute_ping_stats, evaluate_diagnostics};
 use crate::model::{
-    AnomalyEvent, BaselineSnapshot, DomainStatus, DomainTarget, HistoryPoint, PingSample, Severity,
-    TelemetryState, WorkerCommand,
+    AnomalyEvent, BaselineSnapshot, DomainStatus, DomainTarget, HistoryPoint, PingSample,
+    RouteTarget, Severity, TelemetryState, WorkerCommand,
 };
 use crate::storage::Storage;
 
@@ -27,6 +27,7 @@ impl EngineHandle {
         let mut init = TelemetryState::default();
         let domain_targets = storage.load_domains();
         init.domains = domain_targets.into_iter().map(DomainStatus::new).collect();
+        init.route_targets = storage.load_route_targets();
         init.snapshots = storage.load_snapshots();
         init.history = storage.load_history_24h();
         init.events = storage.load_events_24h();
@@ -542,26 +543,47 @@ fn command_loop(
             WorkerCommand::RunRouteTrace => {
                 let st2 = Arc::clone(&state);
                 let wk2 = Arc::clone(&waker);
-                thread::spawn(move || {
-                    let (interfaces, gw_ip) = {
-                        let mut st = st2.lock().unwrap();
-                        if st.route_topology.running {
-                            return;
+                thread::spawn(move || do_route_trace(&st2, &wk2));
+            }
+            WorkerCommand::AddRouteTarget { name, host_or_url } => {
+                if let Some(target) = build_custom_route_target(&name, &host_or_url) {
+                    {
+                        let mut st = state.lock().unwrap();
+                        if !st
+                            .route_targets
+                            .iter()
+                            .any(|t| t.host.eq_ignore_ascii_case(&target.host))
+                        {
+                            st.route_targets.push(target.clone());
+                            storage.save_route_targets(&st.route_targets);
+                            st.status_banner = Some(format!(
+                                "已添加路由检测目标 {} ({})，正在探测全链路…",
+                                target.name, target.host
+                            ));
+                        } else {
+                            st.status_banner = Some(format!(
+                                "{} 已在路由检测列表中，正在刷新全链路…",
+                                target.host
+                            ));
                         }
-                        st.route_topology.running = true;
                         st.revision += 1;
-                        (st.interfaces.clone(), st.gateway_ip.clone())
-                    };
-                    notify_ui(&wk2);
-                    let proxy = system::audit_proxy_and_system(&interfaces);
-                    let report = route::collect_route_topology(&proxy, gw_ip.as_deref());
-                    let mut st = st2.lock().unwrap();
-                    st.proxy = proxy;
-                    st.route_topology = report;
-                    st.revision += 1;
-                    drop(st);
-                    notify_ui(&wk2);
-                });
+                    }
+                    notify_ui(&waker);
+                    let st2 = Arc::clone(&state);
+                    let wk2 = Arc::clone(&waker);
+                    thread::spawn(move || do_route_trace(&st2, &wk2));
+                }
+            }
+            WorkerCommand::RemoveRouteTarget(id) => {
+                let mut st = state.lock().unwrap();
+                st.route_targets.retain(|t| t.builtin || t.id != id);
+                st.route_topology
+                    .services
+                    .retain(|s| s.builtin || s.id != id);
+                storage.save_route_targets(&st.route_targets);
+                st.revision += 1;
+                drop(st);
+                notify_ui(&waker);
             }
             WorkerCommand::ShowAboutVersion => {
                 let mut st = state.lock().unwrap();
@@ -572,6 +594,80 @@ fn command_loop(
             }
         }
     }
+}
+
+fn build_custom_route_target(name: &str, host_or_url: &str) -> Option<RouteTarget> {
+    let raw = host_or_url.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}/")
+    };
+    let without_scheme = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let authority = without_scheme.split('/').next().unwrap_or("").trim();
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    let display_name = if name.trim().is_empty() {
+        host.clone()
+    } else {
+        name.trim().to_string()
+    };
+    Some(RouteTarget {
+        id: format!("custom-{}", Local::now().timestamp_millis()),
+        name: display_name,
+        host,
+        url,
+        builtin: false,
+    })
+}
+
+fn do_route_trace(state: &Arc<Mutex<TelemetryState>>, waker: &Arc<Mutex<Option<WakeFn>>>) {
+    let (interfaces, gw_ip, phys_iface, targets) = {
+        let mut st = state.lock().unwrap();
+        if st.route_topology.running {
+            return;
+        }
+        st.route_topology.running = true;
+        st.revision += 1;
+        let phys = if !st.wifi.interface_name.is_empty() {
+            Some(st.wifi.interface_name.clone())
+        } else {
+            st.interfaces
+                .iter()
+                .find(|i| i.name.starts_with("en") && !i.ips.is_empty())
+                .map(|i| i.name.clone())
+        };
+        (
+            st.interfaces.clone(),
+            st.gateway_ip.clone(),
+            phys,
+            st.route_targets.clone(),
+        )
+    };
+    notify_ui(waker);
+
+    let proxy = system::audit_proxy_and_system(&interfaces);
+    let report =
+        route::collect_route_topology(&proxy, gw_ip.as_deref(), phys_iface.as_deref(), &targets);
+    {
+        let mut st = state.lock().unwrap();
+        st.proxy = proxy;
+        st.route_topology = report;
+        st.revision += 1;
+    }
+    notify_ui(waker);
 }
 
 fn do_wifi_scan(

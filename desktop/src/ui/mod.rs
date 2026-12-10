@@ -18,8 +18,8 @@ use gpui_kit::{
 
 use crate::engine::EngineHandle;
 use crate::model::{
-    AiDiagReport, BaselineSnapshot, BlameOwner, ProbeMode, RouteHop, RouteServiceId, SegmentStatus,
-    Severity, TelemetryState, WorkerCommand, format_bytes_per_sec, format_bytes_total,
+    AiDiagReport, BaselineSnapshot, BlameOwner, ProbeMode, RouteHop, SegmentStatus, Severity,
+    TelemetryState, WorkerCommand, format_bytes_per_sec, format_bytes_total,
 };
 use crate::tray::TrayController;
 use charts::ChartInteraction;
@@ -34,9 +34,9 @@ pub use widgets::AppAssets;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
-    Route,
     Spectrum,
     Watch24,
+    Route,
     AiDiag,
     System,
 }
@@ -45,9 +45,9 @@ impl Page {
     fn from_index(ix: usize) -> Self {
         match ix {
             0 => Self::Overview,
-            1 => Self::Route,
-            2 => Self::Spectrum,
-            3 => Self::Watch24,
+            1 => Self::Spectrum,
+            2 => Self::Watch24,
+            3 => Self::Route,
             4 => Self::AiDiag,
             _ => Self::System,
         }
@@ -56,9 +56,9 @@ impl Page {
     fn index(self) -> usize {
         match self {
             Self::Overview => 0,
-            Self::Route => 1,
-            Self::Spectrum => 2,
-            Self::Watch24 => 3,
+            Self::Spectrum => 1,
+            Self::Watch24 => 2,
+            Self::Route => 3,
             Self::AiDiag => 4,
             Self::System => 5,
         }
@@ -109,7 +109,7 @@ pub struct NetworkDoctorView {
     tray: Option<TrayController>,
     last_synced_rev: u64,
     page: Page,
-    route_focus: Option<RouteServiceId>,
+    route_focus: Option<String>,
     ai_tab: AiTab,
     history_window: HistoryWindow,
     app_theme: AppTheme,
@@ -119,6 +119,7 @@ pub struct NetworkDoctorView {
     history_chart: ChartInteraction,
     domain_name_input: Entity<InputState>,
     domain_url_input: Entity<InputState>,
+    route_host_input: Entity<InputState>,
     new_domain_direct: bool,
     toast: Option<(AlertKind, String, u64)>,
     toast_seq: u64,
@@ -157,6 +158,10 @@ impl NetworkDoctorView {
             cx.new(|cx| InputState::new(window, cx).placeholder("显示名称（如：Polymarket）"));
         let domain_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("域名或 URL（如：example.com）"));
+        let route_host_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入任意域名或 URL（如：github.com / cursor.sh）")
+        });
 
         let sub = cx.subscribe_in(
             &domain_url_input,
@@ -164,6 +169,15 @@ impl NetworkDoctorView {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.submit_custom_domain(window, cx);
+                }
+            },
+        );
+        let sub_route = cx.subscribe_in(
+            &route_host_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_custom_route_target(window, cx);
                 }
             },
         );
@@ -205,10 +219,11 @@ impl NetworkDoctorView {
             history_chart: ChartInteraction::default(),
             domain_name_input,
             domain_url_input,
+            route_host_input,
             new_domain_direct: false,
             toast: None,
             toast_seq: 0,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, sub_route],
         }
     }
 
@@ -268,6 +283,27 @@ impl NetworkDoctorView {
         self.engine
             .send(WorkerCommand::AddDomain { name, url, mode });
         self.show_toast(AlertKind::Info, "已添加自定义监控域名，正在立即探测…", cx);
+    }
+
+    fn submit_custom_route_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host_or_url = self.route_host_input.read(cx).value().to_string();
+        if host_or_url.trim().is_empty() {
+            return;
+        }
+        self.route_host_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.engine.send(WorkerCommand::AddRouteTarget {
+            name: String::new(),
+            host_or_url: host_or_url.clone(),
+        });
+        self.show_toast(
+            AlertKind::Info,
+            format!(
+                "已添加 {}，正在执行 MTR 全链路路由探测…",
+                host_or_url.trim()
+            ),
+            cx,
+        );
     }
 }
 
@@ -333,7 +369,7 @@ impl Render for NetworkDoctorView {
                             .render_overview(&snap, mono.clone(), pal, cx)
                             .into_any_element(),
                         Page::Route => self
-                            .render_route_topology(&snap, mono.clone(), pal, cx)
+                            .render_route_topology(&snap, mono.clone(), pal, window, cx)
                             .into_any_element(),
                         Page::Spectrum => self
                             .render_spectrum(&snap, mono.clone(), pal, cx)
@@ -448,9 +484,9 @@ impl NetworkDoctorView {
             "main-tabs",
             [
                 "总览",
-                "路由线路",
                 "5GHz 频谱",
                 "24h 守护",
+                "路由线路",
                 "AI 诊断",
                 "本机 & DNS",
             ],
@@ -2962,43 +2998,59 @@ impl NetworkDoctorView {
             )
     }
 
-    /// End-to-end AI service routing topology ("路由线路") inspired by visual network path maps.
+    /// End-to-end AI service & custom domain routing topology ("路由线路").
     fn render_route_topology(
         &self,
         snap: &TelemetryState,
         mono: SharedString,
         pal: UiPalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let rt = &snap.route_topology;
-        let focus_idx = match self.route_focus {
-            None => 0,
-            Some(RouteServiceId::Antigravity) => 1,
-            Some(RouteServiceId::Claude) => 2,
-            Some(RouteServiceId::Codex) => 3,
-        };
+        let targets = &snap.route_targets;
 
-        let filter_tabs = segmented_tabs(
-            "route-focus-tabs",
-            ["全部对比", "Antigravity", "Claude", "Codex"],
-            focus_idx,
-            true,
-            pal,
-            {
-                let view = cx.entity().downgrade();
-                move |ix, _, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        this.route_focus = match ix {
-                            1 => Some(RouteServiceId::Antigravity),
-                            2 => Some(RouteServiceId::Claude),
-                            3 => Some(RouteServiceId::Codex),
-                            _ => None,
-                        };
-                        cx.notify();
-                    });
-                }
-            },
-        );
+        // Dynamic target filter pills ("全部对比" + every built-in & custom domain)
+        let mut filter_bar = h_flex().items_center().gap(px(5.0)).flex_wrap().child({
+            let all_btn = UiButton::new("route-filter-all", pal)
+                .xsmall()
+                .label("全部对比")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.route_focus = None;
+                    cx.notify();
+                }));
+            if self.route_focus.is_none() {
+                all_btn.primary_outline().build()
+            } else {
+                all_btn.ghost().build()
+            }
+        });
+        for (idx, t) in targets.iter().enumerate() {
+            let tid = t.id.clone();
+            let is_active = self.route_focus.as_deref() == Some(t.id.as_str());
+            let short = t
+                .name
+                .split_whitespace()
+                .next()
+                .unwrap_or(&t.name)
+                .to_string();
+            let btn = UiButton::new(SharedString::from(format!("route-filter-{idx}")), pal)
+                .xsmall()
+                .label(short)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.route_focus = if this.route_focus.as_deref() == Some(tid.as_str()) {
+                        None
+                    } else {
+                        Some(tid.clone())
+                    };
+                    cx.notify();
+                }));
+            filter_bar = filter_bar.child(if is_active {
+                btn.primary_outline().build()
+            } else {
+                btn.ghost().build()
+            });
+        }
 
         let trace_btn = UiButton::new("btn-route-trace", pal)
             .primary()
@@ -3006,7 +3058,7 @@ impl NetworkDoctorView {
             .icon(IconName::RefreshCw)
             .loading(rt.running)
             .label(if rt.running {
-                "正在探测全链路…"
+                "正在执行 MTR 全链路探测…"
             } else {
                 "立即探测全链路"
             })
@@ -3014,11 +3066,76 @@ impl NetworkDoctorView {
                 this.engine.send(WorkerCommand::RunRouteTrace);
                 this.show_toast(
                     AlertKind::Info,
-                    "正在并发探测 Antigravity / Claude / Codex 路由与全球落地节点…",
+                    "正在并发执行本地直连 GeoIP、MTR 多跳追踪与全目标路由探测…",
                     cx,
                 );
             }))
             .build();
+
+        // Custom domain input bar + one-click presets
+        let add_btn = UiButton::new("btn-route-add", pal)
+            .primary()
+            .small()
+            .icon(IconName::Plus)
+            .label("添加并探测")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.submit_custom_route_target(window, cx);
+            }))
+            .build();
+
+        let preset_btn =
+            |id: &'static str, name: &'static str, host: &'static str, cx: &mut Context<Self>| {
+                UiButton::new(id, pal)
+                    .outline()
+                    .xsmall()
+                    .label(format!("+ {name}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.engine.send(WorkerCommand::AddRouteTarget {
+                            name: name.to_string(),
+                            host_or_url: host.to_string(),
+                        });
+                        this.show_toast(
+                            AlertKind::Info,
+                            format!("已添加 {name} ({host})，正在执行 MTR 路由探测…"),
+                            cx,
+                        );
+                    }))
+                    .build()
+            };
+
+        let custom_domain_bar = surface_card(pal).py(px(10.0)).gap(px(8.0)).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.0))
+                .flex_wrap()
+                .child(div().flex_1().min_w(px(240.0)).child(text_input_box(
+                    "input-route-host",
+                    &self.route_host_input,
+                    window,
+                    cx,
+                    pal,
+                )))
+                .child(add_btn)
+                .child(preset_btn(
+                    "preset-route-github",
+                    "GitHub",
+                    "github.com",
+                    cx,
+                ))
+                .child(preset_btn(
+                    "preset-route-cursor",
+                    "Cursor",
+                    "cursor.com",
+                    cx,
+                ))
+                .child(preset_btn(
+                    "preset-route-cf",
+                    "Cloudflare",
+                    "www.cloudflare.com",
+                    cx,
+                )),
+        );
 
         let wifi_label = if snap.wifi.connected {
             format!(
@@ -3038,12 +3155,34 @@ impl NetworkDoctorView {
         };
 
         let ok_count = rt.services.iter().filter(|s| s.ok).count();
-        let total_svcs = rt.services.len().max(3);
+        let total_svcs = rt.services.len().max(targets.len());
         let fastest = rt
             .services
             .iter()
-            .filter_map(|s| s.total_ms.map(|ms| (s.id.short_label(), ms)))
+            .filter_map(|s| {
+                s.total_ms
+                    .map(|ms| (s.name.split_whitespace().next().unwrap_or(&s.name), ms))
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1));
+
+        let local_title = match (&rt.local_geo.city, &rt.local_geo.country) {
+            (Some(c), Some(cc)) => format!("{c} ({cc})"),
+            (Some(c), None) => c.clone(),
+            _ => snap
+                .gw_stats
+                .avg_ms
+                .map(|ms| format!("LAN {ms:.1} ms"))
+                .unwrap_or_else(|| "等待识别位置".to_string()),
+        };
+        let local_sub = match (&rt.local_geo.ip, &rt.local_geo.isp) {
+            (Some(ip), Some(isp)) => format!("{ip} · {isp}"),
+            (Some(ip), None) => format!("{ip} · {wifi_label}"),
+            _ => format!(
+                "{} · 网关 {}",
+                wifi_label,
+                snap.gateway_ip.as_deref().unwrap_or("--")
+            ),
+        };
 
         let egress_loc = match (&rt.egress_geo.city, &rt.egress_geo.country) {
             (Some(c), Some(cc)) => format!("{c} ({cc})"),
@@ -3097,16 +3236,9 @@ impl NetworkDoctorView {
             .gap(px(10.0))
             .flex_wrap()
             .child(kpi_card(
-                "本地接入与网关",
-                snap.gw_stats
-                    .avg_ms
-                    .map(|ms| format!("LAN {ms:.1} ms"))
-                    .unwrap_or_else(|| "LAN --".to_string()),
-                format!(
-                    "{} · 网关 {}",
-                    wifi_label,
-                    snap.gateway_ip.as_deref().unwrap_or("--")
-                ),
+                "本机真实位置 (国内直连)",
+                local_title,
+                local_sub,
                 BadgeTone::Info,
             ))
             .child(kpi_card(
@@ -3130,15 +3262,15 @@ impl NetworkDoctorView {
                 BadgeTone::Primary,
             ))
             .child(kpi_card(
-                "AI 服务可达总览",
+                "目标服务可达总览",
                 if rt.services.is_empty() {
-                    "-- / 3".to_string()
+                    format!("-- / {total_svcs}")
                 } else {
                     format!("{ok_count} / {total_svcs} 畅通")
                 },
                 fastest
                     .map(|(name, ms)| format!("最快：{name} ({ms:.0} ms)"))
-                    .unwrap_or_else(|| "涵盖 Antigravity / Claude / Codex".to_string()),
+                    .unwrap_or_else(|| "支持内置 AI 服务与任意自定义域名".to_string()),
                 if !rt.services.is_empty() && ok_count == total_svcs {
                     BadgeTone::Success
                 } else if ok_count > 0 {
@@ -3150,16 +3282,17 @@ impl NetworkDoctorView {
 
         let flow_chart = charts::route_flow_topology_chart(
             rt,
+            targets,
             wifi_label,
             snap.gateway_ip.clone(),
             snap.gw_stats.avg_ms,
-            self.route_focus,
+            self.route_focus.as_deref(),
             mono.clone(),
             {
                 let view = cx.entity().downgrade();
                 move |id, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.route_focus = if this.route_focus == Some(id) {
+                        this.route_focus = if this.route_focus.as_deref() == Some(id.as_str()) {
                             None
                         } else {
                             Some(id)
@@ -3170,13 +3303,16 @@ impl NetworkDoctorView {
             },
         );
 
-        let global_map = charts::route_global_map_chart(rt, self.route_focus, mono.clone());
+        let global_map =
+            charts::route_global_map_chart(rt, self.route_focus.as_deref(), mono.clone());
 
         // Service comparison rows
         let visible_services: Vec<_> = rt
             .services
             .iter()
-            .filter(|s| self.route_focus.is_none() || self.route_focus == Some(s.id))
+            .filter(|s| {
+                self.route_focus.is_none() || self.route_focus.as_deref() == Some(s.id.as_str())
+            })
             .collect();
 
         let mut svc_table = v_flex().w_full().gap(px(6.0)).child(
@@ -3189,11 +3325,11 @@ impl NetworkDoctorView {
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.fg_muted)
-                .child(div().w(px(145.0)).child("目标 AI 服务"))
-                .child(div().flex_1().min_w_0().child("入口域名 & DNS 解析"))
-                .child(div().w(px(145.0)).child("接入通道"))
-                .child(div().w(px(135.0)).child("边缘 / CDN POP"))
-                .child(div().w(px(105.0)).child("端到端延迟"))
+                .child(div().w(px(140.0)).child("目标服务"))
+                .child(div().flex_1().min_w_0().child("入口域名 & DNS / 真实 IP"))
+                .child(div().w(px(135.0)).child("接入通道"))
+                .child(div().w(px(145.0)).child("边缘 POP / 源站"))
+                .child(div().w(px(95.0)).child("端到端延迟"))
                 .child(div().w(px(195.0)).child("路由与地区结论")),
         );
 
@@ -3205,29 +3341,32 @@ impl NetworkDoctorView {
                     .text_size(px(12.0))
                     .text_color(pal.fg_muted)
                     .child(if rt.running {
-                        "正在并发执行 DNS、GeoIP、CDN POP 与逐跳路由探测，请稍候 2–5 秒…"
+                        "正在并发执行国内直连 GeoIP、UDP 真实 IP 解析与 MTR 24 跳路由追踪，请稍候 3–6 秒…"
                     } else {
                         "尚未执行路由线路探测，请点击右上角「立即探测全链路」。"
                     }),
             );
         } else {
-            for svc in visible_services {
+            for (idx, svc) in visible_services.iter().enumerate() {
                 let ip_line = match &svc.resolved_ip {
                     Some(ip) if svc.is_fake_ip => format!("{ip} (Fake-IP)"),
                     Some(ip) => ip.clone(),
                     None => "未解析".to_string(),
                 };
-                let pop_line = svc
-                    .cdn_pop
-                    .as_deref()
-                    .or(svc.edge_city.as_deref())
-                    .unwrap_or("--")
-                    .to_string();
+                let pop_line = match (&svc.cdn_pop, &svc.edge_city) {
+                    (Some(pop), Some(city)) => format!("{pop} · {city}"),
+                    (Some(pop), None) => pop.clone(),
+                    (None, Some(city)) => city.clone(),
+                    (None, None) => "--".to_string(),
+                };
                 let ms_line = match (svc.total_ms, svc.direct_ms) {
                     (Some(ms), Some(dms)) => format!("{ms:.0}ms (直连 {dms:.0}ms)"),
                     (Some(ms), None) => format!("{ms:.0} ms"),
                     (None, _) => "超时".to_string(),
                 };
+                let remove_id = svc.id.clone();
+                let is_custom = !svc.builtin;
+
                 svc_table = svc_table.child(
                     h_flex()
                         .w_full()
@@ -3242,12 +3381,13 @@ impl NetworkDoctorView {
                         .text_size(px(12.0))
                         .child(
                             v_flex()
-                                .w(px(145.0))
+                                .w(px(140.0))
                                 .flex_shrink_0()
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.fg)
+                                        .truncate()
                                         .child(svc.name.clone()),
                                 )
                                 .when_some(svc.google_gl.clone(), |el, gl| {
@@ -3282,7 +3422,7 @@ impl NetworkDoctorView {
                         )
                         .child(
                             div()
-                                .w(px(145.0))
+                                .w(px(135.0))
                                 .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .text_color(pal.fg_secondary)
@@ -3291,59 +3431,93 @@ impl NetworkDoctorView {
                         )
                         .child(
                             div()
-                                .w(px(135.0))
+                                .w(px(145.0))
                                 .flex_shrink_0()
                                 .font_family(mono.clone())
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(pal.cyan)
                                 .truncate()
                                 .child(pop_line),
                         )
                         .child(
                             div()
-                                .w(px(105.0))
+                                .w(px(95.0))
                                 .flex_shrink_0()
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(px(11.5))
                                 .child(ms_line),
                         )
-                        .child(div().w(px(195.0)).flex_shrink_0().child(dot_badge(
-                            severity_tone(svc.severity),
-                            svc.verdict.clone(),
-                            None,
-                            pal,
-                        ))),
+                        .child(
+                            h_flex()
+                                .w(px(195.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(div().min_w_0().flex_1().child(dot_badge(
+                                    severity_tone(svc.severity),
+                                    svc.verdict.clone(),
+                                    None,
+                                    pal,
+                                )))
+                                .when(is_custom, |el| {
+                                    el.child(
+                                        UiButton::new(
+                                            SharedString::from(format!("btn-del-route-{idx}")),
+                                            pal,
+                                        )
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Delete)
+                                        .tooltip("移除该自定义路由检测目标")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.route_focus.as_deref()
+                                                == Some(remove_id.as_str())
+                                            {
+                                                this.route_focus = None;
+                                            }
+                                            this.engine.send(WorkerCommand::RemoveRouteTarget(
+                                                remove_id.clone(),
+                                            ));
+                                            cx.notify();
+                                        }))
+                                        .build(),
+                                    )
+                                }),
+                        ),
                 );
             }
         }
 
-        // Choose hops to display: focused service hops (if real trace > 1 hop), otherwise underlay ISP hops
+        // Choose MTR hops to display: focused target's multi-hop trace if available, else physical underlay trace
         let focused_svc = self
             .route_focus
+            .as_deref()
             .and_then(|id| rt.services.iter().find(|s| s.id == id));
-        let (hops_title, hops_subtitle, hops_slice): (String, String, &[RouteHop]) =
-            match focused_svc {
-                Some(svc) if svc.hops.len() > 1 => (
-                    format!("逐跳路由追踪 · {} ({})", svc.name, svc.host),
-                    format!("实测 {} 跳 · 经由 {}", svc.hops.len(), svc.via_mode),
-                    &svc.hops,
+        let (hops_title, hops_subtitle, engine_tag, hops_slice): (
+            String,
+            String,
+            String,
+            &[RouteHop],
+        ) = match focused_svc {
+            Some(svc) if !svc.hops.is_empty() => (
+                format!("MTR 逐跳路由追踪 · {} ({})", svc.name, svc.host),
+                format!(
+                    "实测 {} 跳 · 经由 {} · 支持丢包率 / 均值 / 最优 / 峰值统计",
+                    svc.hops.len(),
+                    svc.via_mode
                 ),
-                Some(svc) if svc.is_fake_ip => (
-                    format!("底层物理路由追踪（{} 已由 TUN Fake-IP 接管）", svc.name),
-                    format!(
-                        "{} 解析为 Fake-IP {} 进入本地 TUN 隧道；下表展示底层物理宽带跃点与运营商骨干特征",
-                        svc.host,
-                        svc.resolved_ip.as_deref().unwrap_or("198.18.x.x")
-                    ),
-                    &rt.underlay_hops,
-                ),
-                _ => (
-                    "底层物理路由逐跳追踪 (Traceroute)".to_string(),
-                    "自动标注局域网 / CGNAT / CN2 GIA / 联通 9929 / 163 / 移动 CMI / TUN Fake-IP 跃点".to_string(),
-                    &rt.underlay_hops,
-                ),
-            };
+                svc.trace_engine.clone(),
+                &svc.hops,
+            ),
+            _ => (
+                "MTR 底层物理路由逐跳追踪 (穿透 TUN 实测宽带与跨境骨干)".to_string(),
+                "最多追踪 24 跳，每跳发 3 组 ICMP 探针计算真实丢包率 (Loss%) 与抖动区间，自动标注 CN2 GIA / 联通 9929 / 163 / 移动 CMI".to_string(),
+                rt.trace_engine.clone(),
+                &rt.underlay_hops,
+            ),
+        };
 
         let max_hop_ms = hops_slice
             .iter()
@@ -3360,12 +3534,13 @@ impl NetworkDoctorView {
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.fg_muted)
-                .child(div().w(px(42.0)).child("Hop"))
-                .child(div().w(px(135.0)).child("跃点 IP"))
-                .child(div().w(px(135.0)).child("城市 / 地区"))
+                .child(div().w(px(38.0)).child("Hop"))
+                .child(div().w(px(128.0)).child("跃点 IP"))
+                .child(div().w(px(115.0)).child("城市 / 地区"))
                 .child(div().flex_1().min_w_0().child("ASN / 运营商"))
-                .child(div().w(px(110.0)).child("线路标签"))
-                .child(div().w(px(150.0)).child("延迟 RTT")),
+                .child(div().w(px(95.0)).child("线路标签"))
+                .child(div().w(px(64.0)).child("Loss%"))
+                .child(div().w(px(185.0)).child("Avg / Best / Wrst")),
         );
 
         if hops_slice.is_empty() {
@@ -3376,7 +3551,7 @@ impl NetworkDoctorView {
                     .text_size(px(12.0))
                     .text_color(pal.fg_muted)
                     .child(if rt.running {
-                        "正在收集逐跳 traceroute 与 GeoIP 归属…"
+                        "正在执行 ICMP MTR 多跳探测与批量 GeoIP 归属解析…"
                     } else {
                         "暂无逐跳路由数据，点击「立即探测全链路」开始追踪。"
                     }),
@@ -3398,6 +3573,24 @@ impl NetworkDoctorView {
                     Some("电信 163" | "联通 169") => BadgeTone::Warning,
                     _ => BadgeTone::Neutral,
                 };
+                let loss_val = hop
+                    .loss_pct
+                    .unwrap_or(if hop.ip.is_some() { 0.0 } else { 100.0 });
+                let loss_color = if loss_val >= 50.0 {
+                    pal.danger
+                } else if loss_val > 0.0 {
+                    pal.warning
+                } else {
+                    pal.success
+                };
+                let rtt_text = match (hop.rtt_ms, hop.best_ms, hop.worst_ms) {
+                    (Some(avg), Some(best), Some(wrst)) if (wrst - best).abs() >= 0.2 => {
+                        format!("{avg:.1} ({best:.0}/{wrst:.0})")
+                    }
+                    (Some(avg), _, _) => format!("{avg:.1} ms"),
+                    _ => "*".to_string(),
+                };
+
                 hops_table =
                     hops_table.child(
                         h_flex()
@@ -3411,7 +3604,7 @@ impl NetworkDoctorView {
                             .text_size(px(11.5))
                             .child(
                                 div()
-                                    .w(px(42.0))
+                                    .w(px(38.0))
                                     .flex_shrink_0()
                                     .font_family(mono.clone())
                                     .text_color(pal.fg_muted)
@@ -3419,7 +3612,7 @@ impl NetworkDoctorView {
                             )
                             .child(
                                 div()
-                                    .w(px(135.0))
+                                    .w(px(128.0))
                                     .flex_shrink_0()
                                     .font_family(mono.clone())
                                     .text_color(if hop.ip.is_some() {
@@ -3430,12 +3623,12 @@ impl NetworkDoctorView {
                                     .child(
                                         hop.ip
                                             .clone()
-                                            .unwrap_or_else(|| "* (超时/禁 Ping)".to_string()),
+                                            .unwrap_or_else(|| "* (禁 ICMP / 超时)".to_string()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .w(px(135.0))
+                                    .w(px(115.0))
                                     .flex_shrink_0()
                                     .text_color(pal.fg_secondary)
                                     .truncate()
@@ -3451,32 +3644,38 @@ impl NetworkDoctorView {
                             )
                             .child(
                                 div()
-                                    .w(px(110.0))
+                                    .w(px(95.0))
                                     .flex_shrink_0()
                                     .when_some(hop.carrier_tag.clone(), |el, tag| {
                                         el.child(soft_badge(tag_tone, tag, None, pal))
                                     }),
                             )
                             .child(
+                                div()
+                                    .w(px(64.0))
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_size(px(11.0))
+                                    .text_color(loss_color)
+                                    .child(format!("{loss_val:.0}%")),
+                            )
+                            .child(
                                 h_flex()
-                                    .w(px(150.0))
+                                    .w(px(185.0))
                                     .flex_shrink_0()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(div().flex_1().child(charts::dns_latency_bar(
+                                    .child(div().w(px(64.0)).child(charts::dns_latency_bar(
                                         hop.rtt_ms, max_hop_ms, pal,
                                     )))
                                     .child(
                                         div()
-                                            .w(px(54.0))
+                                            .flex_1()
                                             .font_family(mono.clone())
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.5))
                                             .text_color(pal.fg_secondary)
-                                            .child(
-                                                hop.rtt_ms
-                                                    .map(|ms| format!("{ms:.1}ms"))
-                                                    .unwrap_or_else(|| "*".to_string()),
-                                            ),
+                                            .truncate()
+                                            .child(rtt_text),
                                     ),
                             ),
                     );
@@ -3498,12 +3697,13 @@ impl NetworkDoctorView {
                         h_flex()
                             .items_center()
                             .gap(px(10.0))
+                            .flex_wrap()
                             .child(section_heading(
                                 IconName::Globe,
                                 pal.primary,
-                                "全链路路由拓扑 · Antigravity / Claude / Codex",
+                                "全链路路由拓扑 · AI 服务 & 自定义域名",
                             ))
-                            .child(filter_tabs),
+                            .child(filter_bar),
                     )
                     .child(
                         h_flex()
@@ -3521,6 +3721,7 @@ impl NetworkDoctorView {
                             .child(trace_btn),
                     ),
             )
+            .child(custom_domain_bar)
             .child(kpi_strip)
             // Card 1: End-to-End Flow Topology
             .child(
@@ -3545,7 +3746,7 @@ impl NetworkDoctorView {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.fg_muted)
-                                            .child("光点表示流量方向；点击右侧任意 AI 服务卡片可单独聚焦该服务路径与逐跳详情"),
+                                            .child("光点表示流量方向；点击右侧任意服务/自定义域名卡片可聚焦其 MTR 多跳路由详情"),
                                     ),
                             )
                             .child(
@@ -3556,7 +3757,7 @@ impl NetworkDoctorView {
                                     .child(soft_badge(BadgeTone::Purple, "代理/骨干", None, pal))
                                     .child(soft_badge(BadgeTone::Warning, "Antigravity", None, pal))
                                     .child(soft_badge(BadgeTone::Primary, "Claude", None, pal))
-                                    .child(soft_badge(BadgeTone::Success, "Codex", None, pal)),
+                                    .child(soft_badge(BadgeTone::Success, "Codex / 自定义", None, pal)),
                             ),
                     )
                     .child(flow_chart),
@@ -3577,7 +3778,7 @@ impl NetworkDoctorView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(pal.fg_muted)
-                                    .child("按真实出口 GeoIP 与各 AI 服务 CDN POP（如 SJC / LAX / NRT / SIN / HKG）实时绘制跨太平洋弧线"),
+                                    .child("完整呈现「本机真实城市（国内直连）→ 海外代理落地 → 服务边缘 POP / 核心源站」三段跨洋弧线"),
                             ),
                     )
                     .child(global_map),
@@ -3589,28 +3790,44 @@ impl NetworkDoctorView {
                     .child(section_heading(
                         IconName::Bot,
                         pal.primary,
-                        "三大 AI 服务线路明细对比",
+                        "全目标线路明细对比（支持随时增删自定义域名）",
                     ))
                     .child(svc_table),
             )
-            // Card 4: Hop-by-hop Traceroute
+            // Card 4: MTR Hop-by-hop Trace
             .child(
                 surface_card(pal)
                     .gap(px(10.0))
                     .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(section_heading(
-                                IconName::SquareTerminal,
-                                pal.cyan,
-                                &hops_title,
-                            ))
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
                             .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(pal.fg_muted)
-                                    .child(hops_subtitle),
-                            ),
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(section_heading(
+                                        IconName::SquareTerminal,
+                                        pal.cyan,
+                                        &hops_title,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.fg_muted)
+                                            .child(hops_subtitle),
+                                    ),
+                            )
+                            .when(!engine_tag.is_empty(), |el| {
+                                el.child(soft_badge(
+                                    BadgeTone::Info,
+                                    engine_tag,
+                                    Some(mono.clone()),
+                                    pal,
+                                ))
+                            }),
                     )
                     .child(hops_table),
             )

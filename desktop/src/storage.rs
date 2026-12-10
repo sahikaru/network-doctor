@@ -7,7 +7,10 @@ use std::thread;
 
 use chrono::{Duration, Local};
 
-use crate::model::{AnomalyEvent, DomainTarget, HistoryPoint, SnapshotStore, default_domains};
+use crate::model::{
+    AnomalyEvent, DomainTarget, HistoryPoint, RouteTarget, SnapshotStore, default_domains,
+    default_route_targets,
+};
 
 const MAX_HISTORY_POINTS: usize = 2880;
 const MAX_ANOMALY_EVENTS: usize = 200;
@@ -15,6 +18,7 @@ const COMPACT_INTERVAL_WRITES: usize = 256;
 
 enum PersistJob {
     SaveDomains(Vec<DomainTarget>),
+    SaveRouteTargets(Vec<RouteTarget>),
     SaveSnapshots(SnapshotStore),
     AppendHistory(HistoryPoint),
     AppendEvent(AnomalyEvent),
@@ -39,6 +43,10 @@ impl Storage {
 
     fn domains_path(&self) -> PathBuf {
         self.dir.join("domains.json")
+    }
+
+    fn route_targets_path(&self) -> PathBuf {
+        self.dir.join("route_targets.json")
     }
 
     fn snapshots_path(&self) -> PathBuf {
@@ -68,6 +76,23 @@ impl Storage {
 
     pub fn save_domains(&self, domains: &[DomainTarget]) {
         let _ = self.tx.send(PersistJob::SaveDomains(domains.to_vec()));
+    }
+
+    pub fn load_route_targets(&self) -> Vec<RouteTarget> {
+        let path = self.route_targets_path();
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(list) = serde_json::from_str::<Vec<RouteTarget>>(&raw)
+            && !list.is_empty()
+        {
+            return list;
+        }
+        let defaults = default_route_targets();
+        self.save_route_targets(&defaults);
+        defaults
+    }
+
+    pub fn save_route_targets(&self, targets: &[RouteTarget]) {
+        let _ = self.tx.send(PersistJob::SaveRouteTargets(targets.to_vec()));
     }
 
     pub fn load_snapshots(&self) -> SnapshotStore {
@@ -166,6 +191,7 @@ fn compact_jsonl<T: serde::Serialize>(path: &Path, items: &VecDeque<T>) {
 /// Dedicated background persistence loop so state mutex holders never block on disk I/O.
 fn storage_writer_loop(dir: PathBuf, rx: mpsc::Receiver<PersistJob>) {
     let domains_path = dir.join("domains.json");
+    let route_targets_path = dir.join("route_targets.json");
     let snapshots_path = dir.join("snapshots.json");
     let history_path = dir.join("history.jsonl");
     let events_path = dir.join("events.jsonl");
@@ -178,6 +204,11 @@ fn storage_writer_loop(dir: PathBuf, rx: mpsc::Receiver<PersistJob>) {
             PersistJob::SaveDomains(domains) => {
                 if let Ok(json) = serde_json::to_string_pretty(&domains) {
                     atomic_write(&domains_path, json.as_bytes());
+                }
+            }
+            PersistJob::SaveRouteTargets(targets) => {
+                if let Ok(json) = serde_json::to_string_pretty(&targets) {
+                    atomic_write(&route_targets_path, json.as_bytes());
                 }
             }
             PersistJob::SaveSnapshots(store) => {

@@ -379,49 +379,39 @@ pub struct AiDiagReport {
     pub fix_command: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RouteServiceId {
-    Antigravity,
-    Claude,
-    Codex,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteTarget {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub url: String,
+    pub builtin: bool,
 }
 
-impl RouteServiceId {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Antigravity => "Google Antigravity",
-            Self::Claude => "Claude (Anthropic)",
-            Self::Codex => "Codex (OpenAI)",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Antigravity => "Antigravity",
-            Self::Claude => "Claude",
-            Self::Codex => "Codex",
-        }
-    }
-
-    pub fn primary_host(self) -> &'static str {
-        match self {
-            Self::Antigravity => "cloudcode-pa.googleapis.com",
-            Self::Claude => "api.anthropic.com",
-            Self::Codex => "api.openai.com",
-        }
-    }
-
-    pub fn probe_url(self) -> &'static str {
-        match self {
-            Self::Antigravity => "https://generativelanguage.googleapis.com/v1beta/models",
-            Self::Claude => "https://api.anthropic.com/",
-            Self::Codex => "https://api.openai.com/v1/models",
-        }
-    }
-
-    pub fn all() -> [Self; 3] {
-        [Self::Antigravity, Self::Claude, Self::Codex]
-    }
+pub fn default_route_targets() -> Vec<RouteTarget> {
+    vec![
+        RouteTarget {
+            id: "antigravity".into(),
+            name: "Google Antigravity".into(),
+            host: "cloudcode-pa.googleapis.com".into(),
+            url: "https://generativelanguage.googleapis.com/v1beta/models".into(),
+            builtin: true,
+        },
+        RouteTarget {
+            id: "claude".into(),
+            name: "Claude (Anthropic)".into(),
+            host: "api.anthropic.com".into(),
+            url: "https://api.anthropic.com/".into(),
+            builtin: true,
+        },
+        RouteTarget {
+            id: "codex".into(),
+            name: "Codex (OpenAI)".into(),
+            host: "api.openai.com".into(),
+            url: "https://api.openai.com/v1/models".into(),
+            builtin: true,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -440,6 +430,14 @@ pub struct RouteHop {
     pub hop: u8,
     pub ip: Option<String>,
     pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub loss_pct: Option<f64>,
+    #[serde(default)]
+    pub sent: u8,
+    #[serde(default)]
+    pub best_ms: Option<f64>,
+    #[serde(default)]
+    pub worst_ms: Option<f64>,
     pub city: Option<String>,
     pub country: Option<String>,
     pub asn: Option<String>,
@@ -450,7 +448,9 @@ pub struct RouteHop {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceRouteSummary {
-    pub id: RouteServiceId,
+    pub id: String,
+    #[serde(default)]
+    pub builtin: bool,
     pub name: String,
     pub host: String,
     pub resolved_ip: Option<String>,
@@ -468,6 +468,8 @@ pub struct ServiceRouteSummary {
     pub google_gl: Option<String>,
     pub verdict: String,
     pub severity: Severity,
+    #[serde(default)]
+    pub trace_engine: String,
     pub hops: Vec<RouteHop>,
 }
 
@@ -479,6 +481,8 @@ pub struct RouteTopologyReport {
     pub egress_geo: GeoPoint,
     pub proxy_mode: String,
     pub backbone_tag: String,
+    #[serde(default)]
+    pub trace_engine: String,
     pub underlay_hops: Vec<RouteHop>,
     pub services: Vec<ServiceRouteSummary>,
 }
@@ -529,6 +533,7 @@ pub struct TelemetryState {
     pub snapshots: SnapshotStore,
     pub claude_diag: AiDiagReport,
     pub gemini_diag: AiDiagReport,
+    pub route_targets: Vec<RouteTarget>,
     pub route_topology: RouteTopologyReport,
     pub status_banner: Option<String>,
 }
@@ -573,6 +578,7 @@ impl Default for TelemetryState {
             snapshots: SnapshotStore::default(),
             claude_diag: AiDiagReport::default(),
             gemini_diag: AiDiagReport::default(),
+            route_targets: default_route_targets(),
             route_topology: RouteTopologyReport::default(),
             status_banner: None,
         }
@@ -597,6 +603,11 @@ pub enum WorkerCommand {
     RunClaudeDiag,
     RunGeminiDiag,
     RunRouteTrace,
+    AddRouteTarget {
+        name: String,
+        host_or_url: String,
+    },
+    RemoveRouteTarget(String),
     TogglePause,
     ShowAboutVersion,
 }

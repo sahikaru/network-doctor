@@ -14,8 +14,8 @@ use crate::collectors::probe::{
     is_google_sorry_location, is_location_not_supported_error, parse_ping_rtt_ms,
 };
 use crate::collectors::route::{
-    classify_hop_ip, extract_iata_from_pop, iata_pop_geo, parse_traceroute_output,
-    summarize_backbone_tag,
+    classify_hop_ip, cn_city_coords, extract_iata_from_pop, iata_pop_geo, parse_ipip_local_geo,
+    parse_mtr_report, parse_traceroute_output, summarize_backbone_tag,
 };
 use crate::collectors::system::{
     is_tun_interface, normalize_mac, parse_macos_tun_interfaces, parse_windows_dns_servers,
@@ -761,14 +761,55 @@ Tracing route to 1.1.1.1 over a maximum of 14 hops:
     assert!(win_hops[1].ip.is_none());
     assert_eq!(win_hops[2].carrier_tag.as_deref(), Some("电信 163"));
 
-    // 3) CDN POP IATA extraction & coordinate lookup
+    // 3) MTR report parser & multi-probe traceroute Loss%/Best/Worst calculation
+    let mtr_sample = "\
+Start: 2026-12-10T18:00:00+0800
+HOST: macbook                     Loss%   Snt   Last   Avg  Best  Wrst StDev
+  1.|-- 11.10.128.1                0.0%     4    6.2   8.1   6.2  10.1   1.5
+  2.|-- ???                       100.0     4    0.0   0.0   0.0   0.0   0.0
+  3.|-- 59.43.187.22              25.0%     4   18.4  18.9  18.1  19.8   0.6
+";
+    let mtr_hops = parse_mtr_report(mtr_sample);
+    assert_eq!(mtr_hops.len(), 3);
+    assert_eq!(mtr_hops[0].sent, 4);
+    assert_eq!(mtr_hops[0].loss_pct, Some(0.0));
+    assert_eq!(mtr_hops[0].best_ms, Some(6.2));
+    assert_eq!(mtr_hops[0].worst_ms, Some(10.1));
+    assert!(mtr_hops[1].ip.is_none());
+    assert_eq!(mtr_hops[2].loss_pct, Some(25.0));
+    assert_eq!(mtr_hops[2].carrier_tag.as_deref(), Some("CN2 GIA/GT"));
+
+    let multi_probe_trace = "\
+ 1  11.10.128.1  10.0 ms  6.0 ms  8.0 ms
+ 2  * 192.168.41.82  8.0 ms  *
+";
+    let mp_hops = parse_traceroute_output(multi_probe_trace);
+    assert_eq!(mp_hops.len(), 2);
+    assert_eq!(mp_hops[0].sent, 3);
+    assert_eq!(mp_hops[0].loss_pct, Some(0.0));
+    assert_eq!(mp_hops[0].best_ms, Some(6.0));
+    assert_eq!(mp_hops[0].worst_ms, Some(10.0));
+    assert_eq!(mp_hops[1].sent, 3);
+    assert!(mp_hops[1].loss_pct.unwrap() > 60.0);
+
+    // 4) Domestic China direct GeoIP (myip.ipip.net) & city coordinates
+    let ipip_json = r#"{"ret":"ok","data":{"ip":"103.37.140.45","location":["中国","北京","北京","meituan.com","联通/电信"]}}"#;
+    let local_geo = parse_ipip_local_geo(ipip_json).expect("valid ipip json");
+    assert_eq!(local_geo.city.as_deref(), Some("北京"));
+    assert_eq!(local_geo.country.as_deref(), Some("CN"));
+    assert_eq!(local_geo.ip.as_deref(), Some("103.37.140.45"));
+    assert!(local_geo.lat.is_some() && local_geo.lon.is_some());
+    assert!(cn_city_coords("北京市").is_some());
+    assert!(cn_city_coords("深圳").is_some());
+
+    // 5) CDN POP IATA extraction & coordinate lookup
     assert_eq!(extract_iata_from_pop("CF-SJC").as_deref(), Some("SJC"));
     assert_eq!(extract_iata_from_pop("AWS-NRT57").as_deref(), Some("NRT"));
     assert!(iata_pop_geo("SJC").is_some());
     assert!(iata_pop_geo("HKG").is_some());
     assert!(iata_pop_geo("SIN").is_some());
 
-    // 4) Pacific-centered projection invariants: Asia strictly left of US West Coast
+    // 6) Pacific-centered projection invariants: Asia strictly left of US West Coast
     let (hk_x, hk_y) = project_pacific(22.31, 114.17);
     let (nrt_x, _) = project_pacific(35.68, 139.77);
     let (sjc_x, sjc_y) = project_pacific(37.34, -121.89);
@@ -782,5 +823,7 @@ Tracing route to 1.1.1.1 over a maximum of 14 hops:
         assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
         let noise = rng.gen_ascii_noise(200);
         let _ = parse_traceroute_output(&noise);
+        let _ = parse_mtr_report(&noise);
+        let _ = parse_ipip_local_geo(&noise);
     }
 }

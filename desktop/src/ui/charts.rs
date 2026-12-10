@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::model::{
-    DomainProbeRecord, HistoryPoint, NearbyAp, PingSample, RouteServiceId, RouteTopologyReport,
+    DomainProbeRecord, HistoryPoint, NearbyAp, PingSample, RouteTarget, RouteTopologyReport,
     ServiceRouteSummary, Severity, WifiBand,
 };
 use crate::ui::theme::UiPalette;
@@ -1567,14 +1567,18 @@ pub(crate) fn project_pacific(lat: f64, lon: f64) -> (f32, f32) {
     (nx, ny)
 }
 
-fn route_service_color(id: RouteServiceId, severity: Severity) -> Hsla {
+fn route_service_color(id: &str, idx: usize, severity: Severity) -> Hsla {
     if severity == Severity::Critical {
         return rgb(0xF37868).into();
     }
     match id {
-        RouteServiceId::Antigravity => rgb(0xF5B454).into(),
-        RouteServiceId::Claude => rgb(0xF472B6).into(),
-        RouteServiceId::Codex => rgb(0x60A5FA).into(),
+        "antigravity" => rgb(0xF5B454).into(),
+        "claude" => rgb(0xF472B6).into(),
+        "codex" => rgb(0x60A5FA).into(),
+        _ => {
+            const CUSTOM_PALETTE: [u32; 4] = [0x4ADE80, 0xC4A1FF, 0xFB923C, 0x38BDF8];
+            rgb(CUSTOM_PALETTE[idx % CUSTOM_PALETTE.len()]).into()
+        }
     }
 }
 
@@ -1814,46 +1818,75 @@ fn latency_pill(text: impl Into<SharedString>, accent: Hsla, mono: SharedString)
 }
 
 /// Luolei-inspired dark end-to-end network routing topology ("一张图看全貌").
+/// Dynamically scales to render all built-in AI services plus user-added custom domains.
 #[allow(clippy::too_many_arguments)]
 pub fn route_flow_topology_chart(
     report: &RouteTopologyReport,
+    targets: &[RouteTarget],
     wifi_label: String,
     gateway_ip: Option<String>,
     gw_rtt_ms: Option<f64>,
-    selected: Option<RouteServiceId>,
+    selected: Option<&str>,
     mono: SharedString,
-    on_select: impl Fn(RouteServiceId, &mut Window, &mut App) + 'static,
+    on_select: impl Fn(String, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let on_select: Rc<dyn Fn(RouteServiceId, &mut Window, &mut App)> = Rc::new(on_select);
+    let on_select: Rc<dyn Fn(String, &mut Window, &mut App)> = Rc::new(on_select);
     let teal: Hsla = rgb(0x2DD4BF).into();
     let indigo: Hsla = rgb(0x8B9CFF).into();
     let zone_fg: Hsla = rgb(0x7D8CA2).into();
     let dark_bg: Hsla = rgb(0x070B12).into();
     let dark_border: Hsla = rgb(0x1B2433).into();
 
-    let svc_of = |id: RouteServiceId| -> Option<ServiceRouteSummary> {
-        report.services.iter().find(|s| s.id == id).cloned()
-    };
-    let s_ag = svc_of(RouteServiceId::Antigravity);
-    let s_cl = svc_of(RouteServiceId::Claude);
-    let s_cx = svc_of(RouteServiceId::Codex);
+    #[derive(Clone)]
+    struct RightSlot {
+        id: String,
+        name: String,
+        host: String,
+        svc: Option<ServiceRouteSummary>,
+        color: Hsla,
+        active: bool,
+        is_selected: bool,
+        y_frac: f32,
+        pill_txt: String,
+    }
 
-    let col_ag = route_service_color(
-        RouteServiceId::Antigravity,
-        s_ag.as_ref().map(|s| s.severity).unwrap_or(Severity::Info),
-    );
-    let col_cl = route_service_color(
-        RouteServiceId::Claude,
-        s_cl.as_ref().map(|s| s.severity).unwrap_or(Severity::Info),
-    );
-    let col_cx = route_service_color(
-        RouteServiceId::Codex,
-        s_cx.as_ref().map(|s| s.severity).unwrap_or(Severity::Info),
-    );
+    let n = targets.len().max(1);
+    let canvas_h = ((n as f32) * 86.0 + 44.0).max(292.0);
+    let top_pad = 38.0f32;
+    let usable_h = (canvas_h - top_pad - 14.0).max(120.0);
+    let slot_h = usable_h / (n as f32);
 
-    let act_ag = selected.is_none() || selected == Some(RouteServiceId::Antigravity);
-    let act_cl = selected.is_none() || selected == Some(RouteServiceId::Claude);
-    let act_cx = selected.is_none() || selected == Some(RouteServiceId::Codex);
+    let mut slots: Vec<RightSlot> = Vec::with_capacity(n);
+    for (idx, t) in targets.iter().enumerate() {
+        let svc = report.services.iter().find(|s| s.id == t.id).cloned();
+        let sev = svc.as_ref().map(|s| s.severity).unwrap_or(Severity::Info);
+        let color = route_service_color(&t.id, idx, sev);
+        let is_selected = selected == Some(t.id.as_str());
+        let active = selected.is_none() || is_selected;
+        let center_px = top_pad + slot_h * (idx as f32 + 0.5);
+        let y_frac = (center_px / canvas_h).clamp(0.14, 0.90);
+        let pill_txt = svc
+            .as_ref()
+            .and_then(|s| s.total_ms)
+            .map(|v| format!("{v:.0} ms"))
+            .unwrap_or_else(|| "--".to_string());
+        slots.push(RightSlot {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            host: t.host.clone(),
+            svc,
+            color,
+            active,
+            is_selected,
+            y_frac,
+            pill_txt,
+        });
+    }
+
+    let canvas_curves: Vec<(f32, Hsla, bool)> = slots
+        .iter()
+        .map(|s| (s.y_frac, s.color, s.active))
+        .collect();
 
     let flow_canvas = canvas(
         |_, _, _| {},
@@ -1882,8 +1915,6 @@ pub fn route_flow_topology_chart(
             }
 
             let y_mid = oy + h * 0.54;
-            let y_top = oy + h * 0.24;
-            let y_bot = oy + h * 0.84;
 
             // Col 1 -> Col 2 (Local -> Proxy/Gateway)
             paint_cubic_flow(
@@ -1901,37 +1932,37 @@ pub fn route_flow_topology_chart(
                 indigo,
                 true,
             );
-            // Col 3 -> Col 4 (Egress Hub -> 3 AI Services)
-            paint_cubic_flow(
-                window,
-                (ox + w * 0.695, y_mid),
-                (ox + w * 0.755, y_top),
-                col_ag,
-                act_ag,
-            );
-            paint_cubic_flow(
-                window,
-                (ox + w * 0.695, y_mid),
-                (ox + w * 0.755, y_mid),
-                col_cl,
-                act_cl,
-            );
-            paint_cubic_flow(
-                window,
-                (ox + w * 0.695, y_mid),
-                (ox + w * 0.755, y_bot),
-                col_cx,
-                act_cx,
-            );
+            // Col 3 -> Col 4 (Egress Hub -> all target services)
+            for &(y_frac, col, active) in &canvas_curves {
+                paint_cubic_flow(
+                    window,
+                    (ox + w * 0.695, y_mid),
+                    (ox + w * 0.755, oy + h * y_frac),
+                    col,
+                    active,
+                );
+            }
         },
     )
     .size_full();
 
+    let local_city = report
+        .local_geo
+        .city
+        .as_deref()
+        .map(|c| format!("本机 · {c}"))
+        .unwrap_or_else(|| "本机设备".to_string());
+    let local_sub = report
+        .local_geo
+        .isp
+        .clone()
+        .unwrap_or_else(|| wifi_label.clone());
     let lan_meta = match (gateway_ip.as_deref(), gw_rtt_ms) {
         (Some(gw), Some(ms)) => format!("网关 {gw} · {ms:.1} ms"),
         (Some(gw), None) => format!("网关 {gw}"),
-        _ => "等待采集网关…".to_string(),
+        _ => wifi_label,
     };
+
     let proxy_title = if report.proxy_mode.is_empty() {
         "待探测代理 / TUN".to_string()
     } else {
@@ -1943,7 +1974,7 @@ pub fn route_flow_topology_chart(
         format!("线路特征：{}", report.backbone_tag)
     };
     let hop_meta = if report.underlay_hops.is_empty() {
-        "支持 CN2 / 9929 / CMI / TUN 识别".to_string()
+        "支持 MTR 丢包/多跳与 CN2/9929 识别".to_string()
     } else {
         format!("底层实测 {} 跳", report.underlay_hops.len())
     };
@@ -1965,64 +1996,6 @@ pub fn route_flow_topology_chart(
         .clone()
         .unwrap_or_else(|| "--".to_string());
 
-    let svc_card =
-        |id: RouteServiceId,
-         svc: Option<ServiceRouteSummary>,
-         accent: Hsla,
-         is_selected: bool,
-         on_select: Rc<dyn Fn(RouteServiceId, &mut Window, &mut App)>| {
-            let subtitle = match &svc {
-                Some(s) => format!(
-                    "{} · {}",
-                    s.cdn_pop
-                        .as_deref()
-                        .or(s.edge_city.as_deref())
-                        .unwrap_or(&s.host),
-                    if s.is_fake_ip { "Fake-IP" } else { "实 IP" }
-                ),
-                None => id.primary_host().to_string(),
-            };
-            let meta = match &svc {
-                Some(s) => {
-                    let ms_str = s
-                        .total_ms
-                        .map(|v| format!("{v:.0} ms"))
-                        .unwrap_or_else(|| "超时".to_string());
-                    let extra = s
-                        .google_gl
-                        .as_deref()
-                        .map(|gl| format!(" · GL:{gl}"))
-                        .unwrap_or_default();
-                    format!(
-                        "{ms_str}{extra} · {}",
-                        if s.ok { "正常" } else { "异常/受限" }
-                    )
-                }
-                None => "点击探测".to_string(),
-            };
-            let btn_id = match id {
-                RouteServiceId::Antigravity => "route-node-ag",
-                RouteServiceId::Claude => "route-node-claude",
-                RouteServiceId::Codex => "route-node-codex",
-            };
-            div()
-                .id(btn_id)
-                .w_full()
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    on_select(id, window, cx);
-                })
-                .child(route_node_card(
-                    id.label(),
-                    subtitle,
-                    meta,
-                    accent,
-                    false,
-                    is_selected,
-                    mono.clone(),
-                ))
-        };
-
     let lan_pill_txt = gw_rtt_ms
         .map(|ms| format!("{ms:.1} ms"))
         .unwrap_or_else(|| "LAN".to_string());
@@ -2031,26 +2004,14 @@ pub fn route_flow_topology_chart(
     } else {
         report.backbone_tag.clone()
     };
-    let ag_pill_txt = s_ag
-        .as_ref()
-        .and_then(|s| s.total_ms)
-        .map(|v| format!("{v:.0} ms"))
-        .unwrap_or_else(|| "--".to_string());
-    let cl_pill_txt = s_cl
-        .as_ref()
-        .and_then(|s| s.total_ms)
-        .map(|v| format!("{v:.0} ms"))
-        .unwrap_or_else(|| "--".to_string());
-    let cx_pill_txt = s_cx
-        .as_ref()
-        .and_then(|s| s.total_ms)
-        .map(|v| format!("{v:.0} ms"))
-        .unwrap_or_else(|| "--".to_string());
 
-    div()
+    let mid_card_top = (canvas_h * 0.54 - 36.0).max(40.0);
+    let mid_pill_top = (mid_card_top + 78.0).min(canvas_h - 26.0);
+
+    let mut root = div()
         .relative()
         .w_full()
-        .h(px(292.0))
+        .h(px(canvas_h))
         .rounded(px(14.0))
         .bg(dark_bg)
         .border_1()
@@ -2067,21 +2028,21 @@ pub fn route_flow_topology_chart(
                 .justify_between()
                 .text_size(px(11.0))
                 .text_color(zone_fg)
-                .child(div().w(relative(0.22)).child("本机入口"))
+                .child(div().w(relative(0.22)).child("本机真实入口"))
                 .child(div().w(relative(0.22)).child("网关 & 代理 / 骨干"))
                 .child(div().w(relative(0.21)).child("海外统一落地"))
-                .child(div().w(relative(0.24)).child("目标 AI 服务（点击聚焦）")),
+                .child(div().w(relative(0.24)).child("目标服务（点击聚焦）")),
         )
         // Col 1: Local device
         .child(
             div()
                 .absolute()
                 .left(relative(0.015))
-                .top(relative(0.41))
+                .top(px(mid_card_top))
                 .w(relative(0.205))
                 .child(route_node_card(
-                    "本机设备",
-                    wifi_label,
+                    local_city,
+                    local_sub,
                     lan_meta,
                     teal,
                     false,
@@ -2094,7 +2055,7 @@ pub fn route_flow_topology_chart(
             div()
                 .absolute()
                 .left(relative(0.270))
-                .top(relative(0.41))
+                .top(px(mid_card_top))
                 .w(relative(0.200))
                 .child(route_node_card(
                     proxy_title,
@@ -2111,7 +2072,7 @@ pub fn route_flow_topology_chart(
             div()
                 .absolute()
                 .left(relative(0.520))
-                .top(relative(0.41))
+                .top(px(mid_card_top))
                 .w(relative(0.180))
                 .child(route_node_card(
                     egress_title,
@@ -2123,91 +2084,100 @@ pub fn route_flow_topology_chart(
                     mono.clone(),
                 )),
         )
-        // Col 4: 3 stacked AI service cards
-        .child(
-            div()
-                .absolute()
-                .left(relative(0.750))
-                .top(relative(0.12))
-                .w(relative(0.235))
-                .child(svc_card(
-                    RouteServiceId::Antigravity,
-                    s_ag,
-                    col_ag,
-                    selected == Some(RouteServiceId::Antigravity),
-                    Rc::clone(&on_select),
-                )),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(relative(0.750))
-                .top(relative(0.41))
-                .w(relative(0.235))
-                .child(svc_card(
-                    RouteServiceId::Claude,
-                    s_cl,
-                    col_cl,
-                    selected == Some(RouteServiceId::Claude),
-                    Rc::clone(&on_select),
-                )),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(relative(0.750))
-                .top(relative(0.70))
-                .w(relative(0.235))
-                .child(svc_card(
-                    RouteServiceId::Codex,
-                    s_cx,
-                    col_cx,
-                    selected == Some(RouteServiceId::Codex),
-                    on_select,
-                )),
-        )
-        // Floating latency pills along edges
+        // Left-side latency pills
         .child(
             div()
                 .absolute()
                 .left(relative(0.215))
-                .top(relative(0.64))
+                .top(px(mid_pill_top))
                 .child(latency_pill(lan_pill_txt, teal, mono.clone())),
         )
         .child(
             div()
                 .absolute()
                 .left(relative(0.460))
-                .top(relative(0.64))
+                .top(px(mid_pill_top))
                 .child(latency_pill(backbone_pill_txt, indigo, mono.clone())),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(relative(0.692))
-                .top(relative(0.24))
-                .child(latency_pill(ag_pill_txt, col_ag, mono.clone())),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(relative(0.692))
-                .top(relative(0.49))
-                .child(latency_pill(cl_pill_txt, col_cl, mono.clone())),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(relative(0.692))
-                .top(relative(0.74))
-                .child(latency_pill(cx_pill_txt, col_cx, mono.clone())),
-        )
+        );
+
+    // Col 4: Dynamic stacked service cards + edge pills
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let subtitle = match &slot.svc {
+            Some(s) => format!(
+                "{} · {}",
+                s.cdn_pop
+                    .as_deref()
+                    .or(s.edge_city.as_deref())
+                    .unwrap_or(&s.host),
+                if s.is_fake_ip { "Fake-IP" } else { "实 IP" }
+            ),
+            None => slot.host.clone(),
+        };
+        let meta = match &slot.svc {
+            Some(s) => {
+                let ms_str = s
+                    .total_ms
+                    .map(|v| format!("{v:.0} ms"))
+                    .unwrap_or_else(|| "超时".to_string());
+                let extra = s
+                    .google_gl
+                    .as_deref()
+                    .map(|gl| format!(" · GL:{gl}"))
+                    .unwrap_or_default();
+                format!(
+                    "{ms_str}{extra} · {}",
+                    if s.ok { "正常" } else { "异常/受限" }
+                )
+            }
+            None => "点击探测".to_string(),
+        };
+        let card_top = (slot.y_frac * canvas_h - 34.0).clamp(32.0, canvas_h - 74.0);
+        let pill_top = (slot.y_frac * canvas_h - 9.0).clamp(34.0, canvas_h - 24.0);
+        let on_sel = Rc::clone(&on_select);
+        let click_id = slot.id.clone();
+
+        root = root
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(0.750))
+                    .top(px(card_top))
+                    .w(relative(0.235))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("route-node-{idx}")))
+                            .w_full()
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                on_sel(click_id.clone(), window, cx);
+                            })
+                            .child(route_node_card(
+                                slot.name,
+                                subtitle,
+                                meta,
+                                slot.color,
+                                false,
+                                slot.is_selected,
+                                mono.clone(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(relative(0.690))
+                    .top(px(pill_top))
+                    .child(latency_pill(slot.pill_txt, slot.color, mono.clone())),
+            );
+    }
+
+    root
 }
 
 /// Luolei-inspired Pacific-centered dot-matrix global arc map ("全球链路一览").
 pub fn route_global_map_chart(
     report: &RouteTopologyReport,
-    selected: Option<RouteServiceId>,
+    selected: Option<&str>,
     mono: SharedString,
 ) -> impl IntoElement {
     let dark_bg: Hsla = rgb(0x070B12).into();
@@ -2228,21 +2198,33 @@ pub fn route_global_map_chart(
         pt: (f32, f32),
         color: Hsla,
         active: bool,
+        short_name: String,
+        city_tag: String,
         label: String,
     }
 
     let mut service_arcs: Vec<MapServiceArc> = Vec::new();
-    for svc in &report.services {
+    for (idx, svc) in report.services.iter().enumerate() {
         if let (Some(la), Some(lo)) = (svc.edge_lat, svc.edge_lon) {
             let pt = project_pacific(la, lo);
-            let color = route_service_color(svc.id, svc.severity);
-            let active = selected.is_none() || selected == Some(svc.id);
+            let color = route_service_color(&svc.id, idx, svc.severity);
+            let active = selected.is_none() || selected == Some(svc.id.as_str());
+            let short_name = svc
+                .name
+                .split_whitespace()
+                .next()
+                .unwrap_or(&svc.name)
+                .to_string();
+            let city_tag = svc
+                .edge_city
+                .as_deref()
+                .or(svc.cdn_pop.as_deref())
+                .unwrap_or(&svc.host)
+                .to_string();
             let label = format!(
-                "{} · {}",
-                svc.edge_city
-                    .as_deref()
-                    .or(svc.cdn_pop.as_deref())
-                    .unwrap_or(svc.id.short_label()),
+                "{} · {} · {}",
+                short_name,
+                city_tag,
                 svc.total_ms
                     .map(|v| format!("{v:.0}ms"))
                     .unwrap_or_else(|| "--".to_string())
@@ -2251,6 +2233,8 @@ pub fn route_global_map_chart(
                 pt,
                 color,
                 active,
+                short_name,
+                city_tag,
                 label,
             });
         }
@@ -2300,7 +2284,6 @@ pub fn route_global_map_chart(
                 for c in 0..64usize {
                     if (mask & (1u64 << c)) != 0 {
                         let px_x = ox + pad_x + (c as f32 / 63.0) * mw;
-                        // Highlight East Asia/Pacific Rim & US West Coast corridors
                         let col = if (20..=28).contains(&c) && (6..=15).contains(&r) {
                             dot_lit
                         } else if (40..=52).contains(&c) && (5..=11).contains(&r) {
@@ -2332,12 +2315,12 @@ pub fn route_global_map_chart(
 
             // 3) Local -> Egress arc
             if egress_pt.is_some()
-                && ((p_local.0 - p_hub.0).abs() > 6.0 || (p_local.1 - p_hub.1).abs() > 6.0)
+                && ((p_local.0 - p_hub.0).abs() > 5.0 || (p_local.1 - p_hub.1).abs() > 5.0)
             {
                 paint_map_arc(window, p_local, p_hub, 14.0, teal, true);
             }
 
-            // 4) Egress -> AI Service Edge arcs
+            // 4) Egress -> Destination Service arcs
             for (ix, arc) in arcs_for_canvas.iter().enumerate() {
                 let p_dst = to_xy(arc.pt);
                 let lift = 18.0 + (ix as f32) * 14.0;
@@ -2354,35 +2337,35 @@ pub fn route_global_map_chart(
     )
     .size_full();
 
-    let local_label = report
-        .local_geo
-        .city
-        .clone()
-        .unwrap_or_else(|| "本地网络".to_string());
+    let local_label = match (&report.local_geo.city, &report.local_geo.isp) {
+        (Some(c), Some(isp)) => format!("本机 · {c} ({isp})"),
+        (Some(c), None) => format!("本机 · {c}"),
+        _ => "本机 · 本地网络".to_string(),
+    };
     let egress_label = match (&report.egress_geo.city, &report.egress_geo.country) {
-        (Some(c), Some(cc)) => format!("出口 {c} ({cc})"),
-        (None, Some(cc)) => format!("出口 {cc}"),
+        (Some(c), Some(cc)) => format!("落地 · {c} ({cc})"),
+        (None, Some(cc)) => format!("落地 · {cc}"),
         _ => "等待探测出口".to_string(),
     };
 
     let mut container = div()
         .relative()
         .w_full()
-        .h(px(260.0))
+        .h(px(284.0))
         .rounded(px(14.0))
         .bg(dark_bg)
         .border_1()
         .border_color(dark_border)
         .overflow_hidden()
         .child(div().absolute().inset_0().child(map_canvas))
-        // Local label pill
+        // Local label pill (placed slightly upper-left of China node so it never collides with TW/HK below)
         .child(
             div()
                 .absolute()
-                .left(relative((local_pt.0 - 0.06).clamp(0.02, 0.80)))
-                .top(relative((local_pt.1 + 0.05).clamp(0.08, 0.82)))
+                .left(relative((local_pt.0 - 0.14).clamp(0.02, 0.72)))
+                .top(relative((local_pt.1 - 0.11).clamp(0.04, 0.76)))
                 .child(latency_pill(
-                    format!("本机 · {local_label}"),
+                    local_label,
                     rgb(0xF472B6).into(),
                     mono.clone(),
                 )),
@@ -2392,13 +2375,37 @@ pub fn route_global_map_chart(
         container = container.child(
             div()
                 .absolute()
-                .left(relative((ep.0 - 0.04).clamp(0.02, 0.78)))
-                .top(relative((ep.1 - 0.12).clamp(0.05, 0.78)))
+                .left(relative((ep.0 - 0.02).clamp(0.02, 0.76)))
+                .top(relative((ep.1 + 0.06).clamp(0.10, 0.76)))
                 .child(latency_pill(egress_label, teal, mono.clone())),
         );
     }
 
-    // Bottom floating service edge summary badges (clean, zero overlap!)
+    // Place crisp staggered destination node badges directly on the Pacific map!
+    let mut placed_y: Vec<(f32, f32)> = Vec::new();
+    for arc in &service_arcs {
+        if !arc.active {
+            continue;
+        }
+        let lx = (arc.pt.0 - 0.04).clamp(0.48, 0.78);
+        let mut ly = (arc.pt.1 - 0.08).clamp(0.05, 0.72);
+        // Prevent vertical label collisions when multiple services land in US West
+        for &(px_old, py_old) in &placed_y {
+            if (lx - px_old).abs() < 0.18 && (ly - py_old).abs() < 0.10 {
+                ly = (py_old + 0.105).min(0.74);
+            }
+        }
+        placed_y.push((lx, ly));
+        container = container.child(div().absolute().left(relative(lx)).top(relative(ly)).child(
+            latency_pill(
+                format!("{} · {}", arc.short_name, arc.city_tag),
+                arc.color,
+                mono.clone(),
+            ),
+        ));
+    }
+
+    // Bottom floating service edge summary badges
     let mut bottom_pills = h_flex()
         .absolute()
         .bottom(px(10.0))
@@ -2408,7 +2415,7 @@ pub fn route_global_map_chart(
         .items_center()
         .gap(px(8.0));
 
-    let mut svc_strip = h_flex().items_center().gap(px(8.0)).flex_wrap();
+    let mut svc_strip = h_flex().items_center().gap(px(6.0)).flex_wrap();
     for arc in service_arcs {
         svc_strip = svc_strip.child(latency_pill(arc.label, arc.color, mono.clone()));
     }
@@ -2417,7 +2424,7 @@ pub fn route_global_map_chart(
             .text_size(px(10.5))
             .text_color(rgb(0x7D8CA2))
             .whitespace_nowrap()
-            .child("太平洋视角 · 实测 GeoIP & CDN POP 坐标"),
+            .child("太平洋视角 · 实测本地/落地/源站地理链路"),
     );
 
     container.child(bottom_pills)
