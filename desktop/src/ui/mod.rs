@@ -1,4 +1,4 @@
-mod charts;
+pub(crate) mod charts;
 mod theme;
 mod widgets;
 
@@ -18,8 +18,8 @@ use gpui_kit::{
 
 use crate::engine::EngineHandle;
 use crate::model::{
-    AiDiagReport, BaselineSnapshot, BlameOwner, ProbeMode, SegmentStatus, Severity, TelemetryState,
-    WorkerCommand, format_bytes_per_sec, format_bytes_total,
+    AiDiagReport, BaselineSnapshot, BlameOwner, ProbeMode, RouteHop, RouteServiceId, SegmentStatus,
+    Severity, TelemetryState, WorkerCommand, format_bytes_per_sec, format_bytes_total,
 };
 use crate::tray::TrayController;
 use charts::ChartInteraction;
@@ -34,6 +34,7 @@ pub use widgets::AppAssets;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    Route,
     Spectrum,
     Watch24,
     AiDiag,
@@ -44,9 +45,10 @@ impl Page {
     fn from_index(ix: usize) -> Self {
         match ix {
             0 => Self::Overview,
-            1 => Self::Spectrum,
-            2 => Self::Watch24,
-            3 => Self::AiDiag,
+            1 => Self::Route,
+            2 => Self::Spectrum,
+            3 => Self::Watch24,
+            4 => Self::AiDiag,
             _ => Self::System,
         }
     }
@@ -54,10 +56,11 @@ impl Page {
     fn index(self) -> usize {
         match self {
             Self::Overview => 0,
-            Self::Spectrum => 1,
-            Self::Watch24 => 2,
-            Self::AiDiag => 3,
-            Self::System => 4,
+            Self::Route => 1,
+            Self::Spectrum => 2,
+            Self::Watch24 => 3,
+            Self::AiDiag => 4,
+            Self::System => 5,
         }
     }
 }
@@ -106,6 +109,7 @@ pub struct NetworkDoctorView {
     tray: Option<TrayController>,
     last_synced_rev: u64,
     page: Page,
+    route_focus: Option<RouteServiceId>,
     ai_tab: AiTab,
     history_window: HistoryWindow,
     app_theme: AppTheme,
@@ -191,6 +195,7 @@ impl NetworkDoctorView {
             tray,
             last_synced_rev: 0,
             page: Page::Overview,
+            route_focus: None,
             ai_tab: AiTab::Claude,
             history_window: HistoryWindow::H6,
             app_theme,
@@ -327,6 +332,9 @@ impl Render for NetworkDoctorView {
                         Page::Overview => self
                             .render_overview(&snap, mono.clone(), pal, cx)
                             .into_any_element(),
+                        Page::Route => self
+                            .render_route_topology(&snap, mono.clone(), pal, cx)
+                            .into_any_element(),
                         Page::Spectrum => self
                             .render_spectrum(&snap, mono.clone(), pal, cx)
                             .into_any_element(),
@@ -438,7 +446,14 @@ impl NetworkDoctorView {
 
         let main_tabs = segmented_tabs(
             "main-tabs",
-            ["总览", "5GHz 频谱", "24h 守护", "AI 诊断", "本机 & DNS"],
+            [
+                "总览",
+                "路由线路",
+                "5GHz 频谱",
+                "24h 守护",
+                "AI 诊断",
+                "本机 & DNS",
+            ],
             self.page.index(),
             false,
             pal,
@@ -446,7 +461,17 @@ impl NetworkDoctorView {
                 let view = cx.entity().downgrade();
                 move |ix, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.page = Page::from_index(ix);
+                        let next = Page::from_index(ix);
+                        this.page = next;
+                        if next == Page::Route {
+                            let need_run = {
+                                let st = this.engine.state.lock().unwrap();
+                                st.route_topology.last_run.is_none() && !st.route_topology.running
+                            };
+                            if need_run {
+                                this.engine.send(WorkerCommand::RunRouteTrace);
+                            }
+                        }
                         cx.notify();
                     });
                 }
@@ -2934,6 +2959,660 @@ impl NetworkDoctorView {
                         cx.notify();
                     }))
                     .build(),
+            )
+    }
+
+    /// End-to-end AI service routing topology ("路由线路") inspired by visual network path maps.
+    fn render_route_topology(
+        &self,
+        snap: &TelemetryState,
+        mono: SharedString,
+        pal: UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rt = &snap.route_topology;
+        let focus_idx = match self.route_focus {
+            None => 0,
+            Some(RouteServiceId::Antigravity) => 1,
+            Some(RouteServiceId::Claude) => 2,
+            Some(RouteServiceId::Codex) => 3,
+        };
+
+        let filter_tabs = segmented_tabs(
+            "route-focus-tabs",
+            ["全部对比", "Antigravity", "Claude", "Codex"],
+            focus_idx,
+            true,
+            pal,
+            {
+                let view = cx.entity().downgrade();
+                move |ix, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.route_focus = match ix {
+                            1 => Some(RouteServiceId::Antigravity),
+                            2 => Some(RouteServiceId::Claude),
+                            3 => Some(RouteServiceId::Codex),
+                            _ => None,
+                        };
+                        cx.notify();
+                    });
+                }
+            },
+        );
+
+        let trace_btn = UiButton::new("btn-route-trace", pal)
+            .primary()
+            .xsmall()
+            .icon(IconName::RefreshCw)
+            .loading(rt.running)
+            .label(if rt.running {
+                "正在探测全链路…"
+            } else {
+                "立即探测全链路"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.engine.send(WorkerCommand::RunRouteTrace);
+                this.show_toast(
+                    AlertKind::Info,
+                    "正在并发探测 Antigravity / Claude / Codex 路由与全球落地节点…",
+                    cx,
+                );
+            }))
+            .build();
+
+        let wifi_label = if snap.wifi.connected {
+            format!(
+                "{} · Ch{} · {}dBm",
+                if snap.wifi.ssid.is_empty() {
+                    "Wi-Fi"
+                } else {
+                    &snap.wifi.ssid
+                },
+                snap.wifi.channel,
+                snap.wifi.rssi_dbm
+            )
+        } else if snap.gateway_ip.is_some() {
+            "有线以太网接入".to_string()
+        } else {
+            "未连接网络".to_string()
+        };
+
+        let ok_count = rt.services.iter().filter(|s| s.ok).count();
+        let total_svcs = rt.services.len().max(3);
+        let fastest = rt
+            .services
+            .iter()
+            .filter_map(|s| s.total_ms.map(|ms| (s.id.short_label(), ms)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+
+        let egress_loc = match (&rt.egress_geo.city, &rt.egress_geo.country) {
+            (Some(c), Some(cc)) => format!("{c} ({cc})"),
+            (None, Some(cc)) => cc.clone(),
+            _ => "等待探测".to_string(),
+        };
+        let egress_sub = rt
+            .egress_geo
+            .ip
+            .clone()
+            .map(|ip| {
+                if let Some(ref isp) = rt.egress_geo.isp {
+                    format!("{ip} · {isp}")
+                } else {
+                    ip
+                }
+            })
+            .unwrap_or_else(|| "点击「立即探测全链路」获取出口 IP 与 ASN".to_string());
+
+        let kpi_card = |label: &str, value: String, sub: String, tone: BadgeTone| {
+            let (_, fg, _) = pal.badge_colors(tone);
+            surface_card(pal)
+                .flex_1()
+                .min_w(px(170.0))
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.fg_muted)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(fg)
+                        .truncate()
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.fg_secondary)
+                        .truncate()
+                        .child(sub),
+                )
+        };
+
+        let kpi_strip = h_flex()
+            .w_full()
+            .gap(px(10.0))
+            .flex_wrap()
+            .child(kpi_card(
+                "本地接入与网关",
+                snap.gw_stats
+                    .avg_ms
+                    .map(|ms| format!("LAN {ms:.1} ms"))
+                    .unwrap_or_else(|| "LAN --".to_string()),
+                format!(
+                    "{} · 网关 {}",
+                    wifi_label,
+                    snap.gateway_ip.as_deref().unwrap_or("--")
+                ),
+                BadgeTone::Info,
+            ))
+            .child(kpi_card(
+                "代理模式与骨干线路",
+                if rt.backbone_tag.is_empty() {
+                    "等待识别".to_string()
+                } else {
+                    rt.backbone_tag.clone()
+                },
+                if rt.proxy_mode.is_empty() {
+                    "自动检测 TUN / 系统代理 / CN2 / 9929 / 163 / CMI".to_string()
+                } else {
+                    rt.proxy_mode.clone()
+                },
+                BadgeTone::Purple,
+            ))
+            .child(kpi_card(
+                "海外统一落地",
+                egress_loc,
+                egress_sub,
+                BadgeTone::Primary,
+            ))
+            .child(kpi_card(
+                "AI 服务可达总览",
+                if rt.services.is_empty() {
+                    "-- / 3".to_string()
+                } else {
+                    format!("{ok_count} / {total_svcs} 畅通")
+                },
+                fastest
+                    .map(|(name, ms)| format!("最快：{name} ({ms:.0} ms)"))
+                    .unwrap_or_else(|| "涵盖 Antigravity / Claude / Codex".to_string()),
+                if !rt.services.is_empty() && ok_count == total_svcs {
+                    BadgeTone::Success
+                } else if ok_count > 0 {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Neutral
+                },
+            ));
+
+        let flow_chart = charts::route_flow_topology_chart(
+            rt,
+            wifi_label,
+            snap.gateway_ip.clone(),
+            snap.gw_stats.avg_ms,
+            self.route_focus,
+            mono.clone(),
+            {
+                let view = cx.entity().downgrade();
+                move |id, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.route_focus = if this.route_focus == Some(id) {
+                            None
+                        } else {
+                            Some(id)
+                        };
+                        cx.notify();
+                    });
+                }
+            },
+        );
+
+        let global_map = charts::route_global_map_chart(rt, self.route_focus, mono.clone());
+
+        // Service comparison rows
+        let visible_services: Vec<_> = rt
+            .services
+            .iter()
+            .filter(|s| self.route_focus.is_none() || self.route_focus == Some(s.id))
+            .collect();
+
+        let mut svc_table = v_flex().w_full().gap(px(6.0)).child(
+            h_flex()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(pal.inset_bg)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.fg_muted)
+                .child(div().w(px(145.0)).child("目标 AI 服务"))
+                .child(div().flex_1().min_w_0().child("入口域名 & DNS 解析"))
+                .child(div().w(px(145.0)).child("接入通道"))
+                .child(div().w(px(135.0)).child("边缘 / CDN POP"))
+                .child(div().w(px(105.0)).child("端到端延迟"))
+                .child(div().w(px(195.0)).child("路由与地区结论")),
+        );
+
+        if visible_services.is_empty() {
+            svc_table = svc_table.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(16.0))
+                    .text_size(px(12.0))
+                    .text_color(pal.fg_muted)
+                    .child(if rt.running {
+                        "正在并发执行 DNS、GeoIP、CDN POP 与逐跳路由探测，请稍候 2–5 秒…"
+                    } else {
+                        "尚未执行路由线路探测，请点击右上角「立即探测全链路」。"
+                    }),
+            );
+        } else {
+            for svc in visible_services {
+                let ip_line = match &svc.resolved_ip {
+                    Some(ip) if svc.is_fake_ip => format!("{ip} (Fake-IP)"),
+                    Some(ip) => ip.clone(),
+                    None => "未解析".to_string(),
+                };
+                let pop_line = svc
+                    .cdn_pop
+                    .as_deref()
+                    .or(svc.edge_city.as_deref())
+                    .unwrap_or("--")
+                    .to_string();
+                let ms_line = match (svc.total_ms, svc.direct_ms) {
+                    (Some(ms), Some(dms)) => format!("{ms:.0}ms (直连 {dms:.0}ms)"),
+                    (Some(ms), None) => format!("{ms:.0} ms"),
+                    (None, _) => "超时".to_string(),
+                };
+                svc_table = svc_table.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(pal.inset_bg.opacity(0.55))
+                        .border_1()
+                        .border_color(pal.border_subtle)
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .child(
+                            v_flex()
+                                .w(px(145.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child(svc.name.clone()),
+                                )
+                                .when_some(svc.google_gl.clone(), |el, gl| {
+                                    el.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(pal.fg_muted)
+                                            .child(format!("Google GL: {gl}")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.5))
+                                        .truncate()
+                                        .child(svc.host.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(pal.fg_muted)
+                                        .truncate()
+                                        .child(ip_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(145.0))
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(pal.fg_secondary)
+                                .truncate()
+                                .child(svc.via_mode.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(135.0))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_size(px(11.5))
+                                .text_color(pal.cyan)
+                                .truncate()
+                                .child(pop_line),
+                        )
+                        .child(
+                            div()
+                                .w(px(105.0))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(11.5))
+                                .child(ms_line),
+                        )
+                        .child(div().w(px(195.0)).flex_shrink_0().child(dot_badge(
+                            severity_tone(svc.severity),
+                            svc.verdict.clone(),
+                            None,
+                            pal,
+                        ))),
+                );
+            }
+        }
+
+        // Choose hops to display: focused service hops (if real trace > 1 hop), otherwise underlay ISP hops
+        let focused_svc = self
+            .route_focus
+            .and_then(|id| rt.services.iter().find(|s| s.id == id));
+        let (hops_title, hops_subtitle, hops_slice): (String, String, &[RouteHop]) =
+            match focused_svc {
+                Some(svc) if svc.hops.len() > 1 => (
+                    format!("逐跳路由追踪 · {} ({})", svc.name, svc.host),
+                    format!("实测 {} 跳 · 经由 {}", svc.hops.len(), svc.via_mode),
+                    &svc.hops,
+                ),
+                Some(svc) if svc.is_fake_ip => (
+                    format!("底层物理路由追踪（{} 已由 TUN Fake-IP 接管）", svc.name),
+                    format!(
+                        "{} 解析为 Fake-IP {} 进入本地 TUN 隧道；下表展示底层物理宽带跃点与运营商骨干特征",
+                        svc.host,
+                        svc.resolved_ip.as_deref().unwrap_or("198.18.x.x")
+                    ),
+                    &rt.underlay_hops,
+                ),
+                _ => (
+                    "底层物理路由逐跳追踪 (Traceroute)".to_string(),
+                    "自动标注局域网 / CGNAT / CN2 GIA / 联通 9929 / 163 / 移动 CMI / TUN Fake-IP 跃点".to_string(),
+                    &rt.underlay_hops,
+                ),
+            };
+
+        let max_hop_ms = hops_slice
+            .iter()
+            .filter_map(|h| h.rtt_ms)
+            .fold(30.0f64, f64::max);
+
+        let mut hops_table = v_flex().w_full().gap(px(5.0)).child(
+            h_flex()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(pal.inset_bg)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.fg_muted)
+                .child(div().w(px(42.0)).child("Hop"))
+                .child(div().w(px(135.0)).child("跃点 IP"))
+                .child(div().w(px(135.0)).child("城市 / 地区"))
+                .child(div().flex_1().min_w_0().child("ASN / 运营商"))
+                .child(div().w(px(110.0)).child("线路标签"))
+                .child(div().w(px(150.0)).child("延迟 RTT")),
+        );
+
+        if hops_slice.is_empty() {
+            hops_table = hops_table.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(14.0))
+                    .text_size(px(12.0))
+                    .text_color(pal.fg_muted)
+                    .child(if rt.running {
+                        "正在收集逐跳 traceroute 与 GeoIP 归属…"
+                    } else {
+                        "暂无逐跳路由数据，点击「立即探测全链路」开始追踪。"
+                    }),
+            );
+        } else {
+            for hop in hops_slice {
+                let loc = match (&hop.city, &hop.country) {
+                    (Some(c), Some(cc)) => format!("{c} · {cc}"),
+                    (Some(c), None) => c.clone(),
+                    (None, Some(cc)) => cc.clone(),
+                    (None, None) if hop.is_private => "本机局域网".to_string(),
+                    (None, None) if hop.is_fake_ip => "虚拟 TUN 网卡".to_string(),
+                    _ => "--".to_string(),
+                };
+                let tag_tone = match hop.carrier_tag.as_deref() {
+                    Some("CN2 GIA/GT" | "联通 9929") => BadgeTone::Success,
+                    Some("TUN Fake-IP") => BadgeTone::Purple,
+                    Some("移动 CMI") => BadgeTone::Info,
+                    Some("电信 163" | "联通 169") => BadgeTone::Warning,
+                    _ => BadgeTone::Neutral,
+                };
+                hops_table =
+                    hops_table.child(
+                        h_flex()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.5))
+                            .rounded(px(6.0))
+                            .bg(pal.inset_bg.opacity(0.45))
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .w(px(42.0))
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_color(pal.fg_muted)
+                                    .child(format!("#{:02}", hop.hop)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(135.0))
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_color(if hop.ip.is_some() {
+                                        pal.fg
+                                    } else {
+                                        pal.fg_muted
+                                    })
+                                    .child(
+                                        hop.ip
+                                            .clone()
+                                            .unwrap_or_else(|| "* (超时/禁 Ping)".to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(135.0))
+                                    .flex_shrink_0()
+                                    .text_color(pal.fg_secondary)
+                                    .truncate()
+                                    .child(loc),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(pal.fg_muted)
+                                    .truncate()
+                                    .child(hop.asn.clone().unwrap_or_else(|| "--".to_string())),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .flex_shrink_0()
+                                    .when_some(hop.carrier_tag.clone(), |el, tag| {
+                                        el.child(soft_badge(tag_tone, tag, None, pal))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .w(px(150.0))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(charts::dns_latency_bar(
+                                        hop.rtt_ms, max_hop_ms, pal,
+                                    )))
+                                    .child(
+                                        div()
+                                            .w(px(54.0))
+                                            .font_family(mono.clone())
+                                            .text_size(px(11.0))
+                                            .text_color(pal.fg_secondary)
+                                            .child(
+                                                hop.rtt_ms
+                                                    .map(|ms| format!("{ms:.1}ms"))
+                                                    .unwrap_or_else(|| "*".to_string()),
+                                            ),
+                                    ),
+                            ),
+                    );
+            }
+        }
+
+        v_flex()
+            .w_full()
+            .gap(px(14.0))
+            // Header bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(section_heading(
+                                IconName::Globe,
+                                pal.primary,
+                                "全链路路由拓扑 · Antigravity / Claude / Codex",
+                            ))
+                            .child(filter_tabs),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .when_some(rt.last_run, |el, ts| {
+                                el.child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.0))
+                                        .text_color(pal.fg_muted)
+                                        .child(format!("实测于 {}", ts.format("%H:%M:%S"))),
+                                )
+                            })
+                            .child(trace_btn),
+                    ),
+            )
+            .child(kpi_strip)
+            // Card 1: End-to-End Flow Topology
+            .child(
+                surface_card(pal)
+                    .gap(px(10.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(section_heading(
+                                        IconName::Network,
+                                        pal.cyan,
+                                        "一张图看全貌 · 端到端流量走向",
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.fg_muted)
+                                            .child("光点表示流量方向；点击右侧任意 AI 服务卡片可单独聚焦该服务路径与逐跳详情"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(soft_badge(BadgeTone::Info, "本机/局域网", None, pal))
+                                    .child(soft_badge(BadgeTone::Purple, "代理/骨干", None, pal))
+                                    .child(soft_badge(BadgeTone::Warning, "Antigravity", None, pal))
+                                    .child(soft_badge(BadgeTone::Primary, "Claude", None, pal))
+                                    .child(soft_badge(BadgeTone::Success, "Codex", None, pal)),
+                            ),
+                    )
+                    .child(flow_chart),
+            )
+            // Card 2: Global Dot-Matrix Arc Map
+            .child(
+                surface_card(pal)
+                    .gap(px(10.0))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(section_heading(
+                                IconName::Globe,
+                                pal.primary,
+                                "全球链路一览 · 地理跨洋路径",
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.fg_muted)
+                                    .child("按真实出口 GeoIP 与各 AI 服务 CDN POP（如 SJC / LAX / NRT / SIN / HKG）实时绘制跨太平洋弧线"),
+                            ),
+                    )
+                    .child(global_map),
+            )
+            // Card 3: Service comparison table
+            .child(
+                surface_card(pal)
+                    .gap(px(10.0))
+                    .child(section_heading(
+                        IconName::Bot,
+                        pal.primary,
+                        "三大 AI 服务线路明细对比",
+                    ))
+                    .child(svc_table),
+            )
+            // Card 4: Hop-by-hop Traceroute
+            .child(
+                surface_card(pal)
+                    .gap(px(10.0))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(section_heading(
+                                IconName::SquareTerminal,
+                                pal.cyan,
+                                &hops_title,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.fg_muted)
+                                    .child(hops_subtitle),
+                            ),
+                    )
+                    .child(hops_table),
             )
     }
 

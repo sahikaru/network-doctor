@@ -13,6 +13,10 @@ use crate::collectors::probe::{
     explain_antigravity_location, extract_google_gl_country, icmp_checksum,
     is_google_sorry_location, is_location_not_supported_error, parse_ping_rtt_ms,
 };
+use crate::collectors::route::{
+    classify_hop_ip, extract_iata_from_pop, iata_pop_geo, parse_traceroute_output,
+    summarize_backbone_tag,
+};
 use crate::collectors::system::{
     is_tun_interface, normalize_mac, parse_macos_tun_interfaces, parse_windows_dns_servers,
     parse_windows_proxy_reg,
@@ -29,6 +33,7 @@ use crate::model::{
     TelemetryState, WifiBand, WifiStatus, app_about_summary, app_version_tag,
 };
 use crate::storage::resolve_data_dir_with;
+use crate::ui::charts::project_pacific;
 use crate::web_server::parse_request_line;
 
 struct Rng(u64);
@@ -684,4 +689,98 @@ fn prop_app_version_metadata_single_source_of_truth() {
 
     let state = TelemetryState::default();
     assert_eq!(state.app_version, tag);
+}
+
+#[test]
+fn prop_route_topology_parsers_and_pacific_projection_invariants() {
+    let mut rng = Rng::from_env(0x7090_000A);
+
+    // 1) IP carrier & Fake-IP classification invariants
+    assert_eq!(
+        classify_hop_ip("198.18.0.1"),
+        (false, true, Some("TUN Fake-IP"))
+    );
+    assert_eq!(
+        classify_hop_ip("59.43.187.1"),
+        (false, false, Some("CN2 GIA/GT"))
+    );
+    assert_eq!(
+        classify_hop_ip("202.97.33.1"),
+        (false, false, Some("电信 163"))
+    );
+    assert_eq!(
+        classify_hop_ip("218.105.1.1"),
+        (false, false, Some("联通 9929"))
+    );
+    assert_eq!(
+        classify_hop_ip("219.158.1.1"),
+        (false, false, Some("联通 169"))
+    );
+    assert_eq!(
+        classify_hop_ip("223.120.2.1"),
+        (false, false, Some("移动 CMI"))
+    );
+    assert_eq!(
+        classify_hop_ip("192.168.1.1"),
+        (true, false, Some("局域网"))
+    );
+    assert_eq!(
+        classify_hop_ip("100.64.0.1"),
+        (true, false, Some("CGNAT / Tailscale"))
+    );
+
+    // 2) Cross-platform traceroute parser (macOS + Windows EN/ZH)
+    let mac_sample = "\
+traceroute to 1.1.1.1 (1.1.1.1), 14 hops max, 40 byte packets
+ 1  192.168.1.1  2.145 ms
+ 2  *
+ 3  59.43.187.22  18.420 ms
+ 4  1.1.1.1  24.910 ms
+";
+    let mac_hops = parse_traceroute_output(mac_sample);
+    assert_eq!(mac_hops.len(), 4);
+    assert_eq!(mac_hops[0].ip.as_deref(), Some("192.168.1.1"));
+    assert!(mac_hops[0].is_private);
+    assert!(mac_hops[1].ip.is_none());
+    assert_eq!(mac_hops[2].carrier_tag.as_deref(), Some("CN2 GIA/GT"));
+    assert_eq!(
+        summarize_backbone_tag(&mac_hops, false, false),
+        "CN2 GIA/GT"
+    );
+
+    let win_sample = "\
+Tracing route to 1.1.1.1 over a maximum of 14 hops:
+
+  1    <1 ms    <1 ms    <1 ms  192.168.1.1
+  2     *        *        *     Request timed out.
+  3    19 ms    20 ms    18 ms  202.97.33.1
+";
+    let win_hops = parse_traceroute_output(win_sample);
+    assert_eq!(win_hops.len(), 3);
+    assert_eq!(win_hops[0].rtt_ms, Some(0.5));
+    assert!(win_hops[1].ip.is_none());
+    assert_eq!(win_hops[2].carrier_tag.as_deref(), Some("电信 163"));
+
+    // 3) CDN POP IATA extraction & coordinate lookup
+    assert_eq!(extract_iata_from_pop("CF-SJC").as_deref(), Some("SJC"));
+    assert_eq!(extract_iata_from_pop("AWS-NRT57").as_deref(), Some("NRT"));
+    assert!(iata_pop_geo("SJC").is_some());
+    assert!(iata_pop_geo("HKG").is_some());
+    assert!(iata_pop_geo("SIN").is_some());
+
+    // 4) Pacific-centered projection invariants: Asia strictly left of US West Coast
+    let (hk_x, hk_y) = project_pacific(22.31, 114.17);
+    let (nrt_x, _) = project_pacific(35.68, 139.77);
+    let (sjc_x, sjc_y) = project_pacific(37.34, -121.89);
+    assert!(hk_x < nrt_x && nrt_x < sjc_x);
+    assert!((0.0..=1.0).contains(&hk_y) && (0.0..=1.0).contains(&sjc_y));
+
+    for _ in 0..500 {
+        let lat = -90.0 + (rng.gen_range_usize(1800) as f64) / 10.0;
+        let lon = -180.0 + (rng.gen_range_usize(3600) as f64) / 10.0;
+        let (x, y) = project_pacific(lat, lon);
+        assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
+        let noise = rng.gen_ascii_noise(200);
+        let _ = parse_traceroute_output(&noise);
+    }
 }

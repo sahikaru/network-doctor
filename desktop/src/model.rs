@@ -379,6 +379,110 @@ pub struct AiDiagReport {
     pub fix_command: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteServiceId {
+    Antigravity,
+    Claude,
+    Codex,
+}
+
+impl RouteServiceId {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Google Antigravity",
+            Self::Claude => "Claude (Anthropic)",
+            Self::Codex => "Codex (OpenAI)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
+    pub fn primary_host(self) -> &'static str {
+        match self {
+            Self::Antigravity => "cloudcode-pa.googleapis.com",
+            Self::Claude => "api.anthropic.com",
+            Self::Codex => "api.openai.com",
+        }
+    }
+
+    pub fn probe_url(self) -> &'static str {
+        match self {
+            Self::Antigravity => "https://generativelanguage.googleapis.com/v1beta/models",
+            Self::Claude => "https://api.anthropic.com/",
+            Self::Codex => "https://api.openai.com/v1/models",
+        }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::Antigravity, Self::Claude, Self::Codex]
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeoPoint {
+    pub ip: Option<String>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub isp: Option<String>,
+    pub asn: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteHop {
+    pub hop: u8,
+    pub ip: Option<String>,
+    pub rtt_ms: Option<f64>,
+    pub city: Option<String>,
+    pub country: Option<String>,
+    pub asn: Option<String>,
+    pub carrier_tag: Option<String>,
+    pub is_private: bool,
+    pub is_fake_ip: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceRouteSummary {
+    pub id: RouteServiceId,
+    pub name: String,
+    pub host: String,
+    pub resolved_ip: Option<String>,
+    pub is_fake_ip: bool,
+    pub via_mode: String,
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub total_ms: Option<f64>,
+    pub direct_ms: Option<f64>,
+    pub cdn_pop: Option<String>,
+    pub edge_city: Option<String>,
+    pub edge_country: Option<String>,
+    pub edge_lat: Option<f64>,
+    pub edge_lon: Option<f64>,
+    pub google_gl: Option<String>,
+    pub verdict: String,
+    pub severity: Severity,
+    pub hops: Vec<RouteHop>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteTopologyReport {
+    pub running: bool,
+    pub last_run: Option<DateTime<Local>>,
+    pub local_geo: GeoPoint,
+    pub egress_geo: GeoPoint,
+    pub proxy_mode: String,
+    pub backbone_tag: String,
+    pub underlay_hops: Vec<RouteHop>,
+    pub services: Vec<ServiceRouteSummary>,
+}
+
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn app_version_tag() -> String {
@@ -425,6 +529,7 @@ pub struct TelemetryState {
     pub snapshots: SnapshotStore,
     pub claude_diag: AiDiagReport,
     pub gemini_diag: AiDiagReport,
+    pub route_topology: RouteTopologyReport,
     pub status_banner: Option<String>,
 }
 
@@ -468,6 +573,7 @@ impl Default for TelemetryState {
             snapshots: SnapshotStore::default(),
             claude_diag: AiDiagReport::default(),
             gemini_diag: AiDiagReport::default(),
+            route_topology: RouteTopologyReport::default(),
             status_banner: None,
         }
     }
@@ -490,6 +596,7 @@ pub enum WorkerCommand {
     SaveBaseline,
     RunClaudeDiag,
     RunGeminiDiag,
+    RunRouteTrace,
     TogglePause,
     ShowAboutVersion,
 }

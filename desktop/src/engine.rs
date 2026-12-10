@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use crate::collectors::{probe, system, wifi};
+use crate::collectors::{probe, route, system, wifi};
 use crate::diagnostics::{compute_ping_stats, evaluate_diagnostics};
 use crate::model::{
     AnomalyEvent, BaselineSnapshot, DomainStatus, DomainTarget, HistoryPoint, PingSample, Severity,
@@ -534,6 +534,30 @@ fn command_loop(
                     let mut st = st2.lock().unwrap();
                     st.proxy = proxy;
                     st.gemini_diag = report;
+                    st.revision += 1;
+                    drop(st);
+                    notify_ui(&wk2);
+                });
+            }
+            WorkerCommand::RunRouteTrace => {
+                let st2 = Arc::clone(&state);
+                let wk2 = Arc::clone(&waker);
+                thread::spawn(move || {
+                    let (interfaces, gw_ip) = {
+                        let mut st = st2.lock().unwrap();
+                        if st.route_topology.running {
+                            return;
+                        }
+                        st.route_topology.running = true;
+                        st.revision += 1;
+                        (st.interfaces.clone(), st.gateway_ip.clone())
+                    };
+                    notify_ui(&wk2);
+                    let proxy = system::audit_proxy_and_system(&interfaces);
+                    let report = route::collect_route_topology(&proxy, gw_ip.as_deref());
+                    let mut st = st2.lock().unwrap();
+                    st.proxy = proxy;
+                    st.route_topology = report;
                     st.revision += 1;
                     drop(st);
                     notify_ui(&wk2);

@@ -59,6 +59,7 @@
   </div>
   <nav id="nav-tabs">
     <button data-tab="overview" class="active">总览诊断</button>
+    <button data-tab="route">路由线路</button>
     <button data-tab="spectrum">5G 频谱</button>
     <button data-tab="watch24">24h 域名</button>
     <button data-tab="claude">Claude 诊断</button>
@@ -113,6 +114,23 @@
         <h3>大白话体检报告</h3>
         <div id="diag-cards"></div>
       </div>
+    </div>
+  </section>
+
+  <section id="tab-route" class="tab">
+    <div class="card">
+      <h3>全链路路由拓扑 · Antigravity / Claude / Codex <button class="btn primary" id="route-trace-btn" onclick="act('/api/route/trace')">立即探测全链路</button></h3>
+      <div id="route-kpi" class="grid g3" style="margin-bottom:12px;"></div>
+      <div style="background:#070B12;border:1px solid #1B2433;border-radius:14px;padding:12px;margin-bottom:14px;">
+        <div class="muted" style="margin-bottom:6px;">一张图看全貌 · 端到端流量走向（本机 → 网关/代理 → 海外落地 → AI 服务边缘节点）</div>
+        <svg id="route-flow-svg" viewBox="0 0 920 230" style="width:100%;height:230px;display:block;"></svg>
+      </div>
+      <div id="route-svc-table"></div>
+    </div>
+    <div class="card" style="margin-top:14px;">
+      <h3>底层逐跳路由追踪 (Traceroute) <span class="muted" id="route-backbone-label">--</span></h3>
+      <table><thead><tr><th>Hop</th><th>跃点 IP</th><th>城市 / 地区</th><th>ASN / 运营商</th><th>线路标签</th><th>延迟</th></tr></thead>
+      <tbody id="route-hops-tbody"></tbody></table>
     </div>
   </section>
 
@@ -183,7 +201,7 @@ function setTab(name) {
 }
 document.querySelectorAll("#nav-tabs button").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
 const initPath = location.pathname.replace(/^\/+/, "");
-if (["claude", "gemini", "spectrum", "watch24", "system"].includes(initPath)) setTab(initPath);
+if (["route", "claude", "gemini", "spectrum", "watch24", "system"].includes(initPath)) setTab(initPath);
 
 async function act(url, body) {
   await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : "{}" });
@@ -243,6 +261,61 @@ function copyVersion() {
   const b = $("banner");
   b.style.display = "block";
   b.textContent = `${text}（已复制）`;
+}
+
+function renderRoute(st) {
+  const rt = st.route_topology || {};
+  const btn = $("route-trace-btn");
+  if (btn) btn.textContent = rt.running ? "正在探测全链路…" : "立即探测全链路";
+  const eg = rt.egress_geo || {};
+  const svcs = rt.services || [];
+  $("route-backbone-label").textContent = `${rt.proxy_mode || "--"} · ${rt.backbone_tag || "--"}`;
+  $("route-kpi").innerHTML = `
+    <div class="card"><h3>代理与骨干特征</h3><strong>${esc(rt.backbone_tag || "待探测")}</strong><div class="muted">${esc(rt.proxy_mode || "--")}</div></div>
+    <div class="card"><h3>海外统一落地</h3><strong class="mono">${esc((eg.city || "--") + (eg.country ? " ("+eg.country+")" : ""))}</strong><div class="muted mono">${esc(eg.ip || "--")} · ${esc(eg.isp || eg.asn || "")}</div></div>
+    <div class="card"><h3>AI 服务可达</h3><strong class="mono">${svcs.filter(s=>s.ok).length} / ${svcs.length || 3}</strong><div class="muted">Antigravity / Claude / Codex</div></div>`;
+
+  const svg = $("route-flow-svg");
+  const ys = [44, 115, 186];
+  const cols = ["#F5B454", "#F472B6", "#60A5FA"];
+  const rightNodes = svcs.length ? svcs : [
+    { name: "Google Antigravity", host: "cloudcode-pa.googleapis.com", ok: false },
+    { name: "Claude (Anthropic)", host: "api.anthropic.com", ok: false },
+    { name: "Codex (OpenAI)", host: "api.openai.com", ok: false },
+  ];
+  const curves = rightNodes.map((s, i) => {
+    const c = s.severity === "Critical" ? "#F37868" : cols[i % 3];
+    const y = ys[i % 3];
+    return `
+      <path d="M 605 115 C 650 115, 650 ${y}, 695 ${y}" fill="none" stroke="${c}" stroke-width="2" opacity="0.85"/>
+      <rect x="695" y="${y-24}" width="212" height="48" rx="10" fill="#0D1420" stroke="${c}" stroke-opacity="0.65"/>
+      <text x="708" y="${y-6}" fill="#F1F5FA" font-size="12" font-weight="600">${esc(s.name)}</text>
+      <text x="708" y="${y+12}" fill="${c}" font-size="11" class="mono">${esc(fmtMs(s.total_ms))} · ${esc(s.cdn_pop || s.edge_city || "--")}</text>`;
+  }).join("");
+  svg.innerHTML = `
+    <path d="M 192 115 C 215 115, 215 115, 240 115" fill="none" stroke="#2DD4BF" stroke-width="2"/>
+    <path d="M 412 115 C 435 115, 435 115, 460 115" fill="none" stroke="#8B9CFF" stroke-width="2"/>
+    <rect x="12" y="87" width="180" height="56" rx="10" fill="#0D1420" stroke="#2DD4BF" stroke-opacity="0.65"/>
+    <text x="24" y="108" fill="#F1F5FA" font-size="12.5" font-weight="600">本机设备</text>
+    <text x="24" y="128" fill="#2DD4BF" font-size="11" class="mono">网关 ${esc(st.gateway_ip || "--")} · ${esc(fmtMs((st.gw_stats||{}).avg_ms))}</text>
+    <rect x="240" y="87" width="172" height="56" rx="10" fill="#0D1420" stroke="#8B9CFF" stroke-opacity="0.65"/>
+    <text x="252" y="108" fill="#F1F5FA" font-size="12" font-weight="600">${esc(rt.proxy_mode || "代理 / TUN")}</text>
+    <text x="252" y="128" fill="#8B9CFF" font-size="11" class="mono">${esc(rt.backbone_tag || "点击探测")}</text>
+    <rect x="460" y="87" width="145" height="56" rx="10" fill="#0C1D1D" stroke="#2DD4BF" stroke-width="1.5"/>
+    <text x="472" y="108" fill="#F1F5FA" font-size="12" font-weight="600">${esc(eg.city || "海外落地")} ${esc(eg.country || "")}</text>
+    <text x="472" y="128" fill="#2DD4BF" font-size="11" class="mono">${esc(eg.ip || "--")}</text>
+    ${curves}`;
+
+  $("route-svc-table").innerHTML = svcs.length
+    ? `<table><thead><tr><th>目标服务</th><th>域名 / 解析 IP</th><th>通道</th><th>边缘 POP</th><th>延迟</th><th>结论</th></tr></thead><tbody>` +
+      svcs.map((s) => `<tr><td><strong>${esc(s.name)}</strong></td><td class="mono">${esc(s.host)}<div class="muted">${esc(s.resolved_ip || "--")}${s.is_fake_ip ? " (Fake-IP)" : ""}</div></td><td>${esc(s.via_mode)}</td><td class="mono">${esc(s.cdn_pop || s.edge_city || "--")}</td><td class="mono">${esc(fmtMs(s.total_ms))}</td><td><span class="badge ${esc(s.severity)}">${esc(s.verdict)}</span></td></tr>`).join("") +
+      `</tbody></table>`
+    : `<p class="muted">点击右上角「立即探测全链路」扫描 Antigravity / Claude / Codex 整体路由。</p>`;
+
+  const hops = rt.underlay_hops || [];
+  $("route-hops-tbody").innerHTML = hops.length
+    ? hops.map((h) => `<tr><td class="mono">#${h.hop}</td><td class="mono">${esc(h.ip || "*")}</td><td>${esc((h.city || "") + (h.country ? " · "+h.country : "") || (h.is_private ? "局域网" : "--"))}</td><td class="muted">${esc(h.asn || "--")}</td><td>${h.carrier_tag ? `<span class="badge Info">${esc(h.carrier_tag)}</span>` : ""}</td><td class="mono">${esc(fmtMs(h.rtt_ms))}</td></tr>`).join("")
+    : `<tr><td colspan="6" class="muted">暂无逐跳路由数据，点击「立即探测全链路」开始追踪。</td></tr>`;
 }
 
 function render(st) {
@@ -309,6 +382,7 @@ function render(st) {
 
   $("events-list").innerHTML = (st.events || []).slice(0, 25).map((e) => `<div class="row"><span><span class="badge ${esc(e.severity)}">${esc(e.category)}</span> ${esc(e.message)}</span><span class="muted mono">${esc((e.timestamp||"").slice(11,19))}</span></div>`).join("") || `<p class="muted">近 24 小时暂无异常事件。</p>`;
 
+  renderRoute(st);
   renderAi("claude-body", st.claude_diag);
   renderAi("gemini-body", st.gemini_diag);
 

@@ -127,8 +127,8 @@ fn handle_client(mut stream: TcpStream, engine: Arc<EngineHandle>) {
     match (method.as_str(), path.as_str()) {
         (
             "GET",
-            "/" | "/index.html" | "/claude" | "/claude.html" | "/gemini" | "/gemini.html"
-            | "/research" | "/research.html",
+            "/" | "/index.html" | "/route" | "/route.html" | "/claude" | "/claude.html" | "/gemini"
+            | "/gemini.html" | "/research" | "/research.html",
         ) => {
             write_response(
                 &mut stream,
@@ -213,6 +213,20 @@ fn handle_client(mut stream: TcpStream, engine: Arc<EngineHandle>) {
         ("POST", "/api/gemini/diag") => {
             engine.send(WorkerCommand::RunGeminiDiag);
             write_json(&mut stream, "200 OK", r#"{"ok":true,"started":true}"#);
+        }
+        ("POST", "/api/route/trace") => {
+            engine.send(WorkerCommand::RunRouteTrace);
+            write_json(&mut stream, "200 OK", r#"{"ok":true,"started":true}"#);
+        }
+        ("GET", "/api/route") => {
+            if query.contains("force=1") {
+                engine.send(WorkerCommand::RunRouteTrace);
+            }
+            let json = {
+                let st = engine.state.lock().unwrap();
+                serde_json::to_string(&st.route_topology).unwrap_or_else(|_| "{}".into())
+            };
+            write_json(&mut stream, "200 OK", &json);
         }
         ("POST", "/api/domains/probe") => {
             engine.send(WorkerCommand::ProbeAllDomains);

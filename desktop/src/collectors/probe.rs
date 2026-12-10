@@ -363,7 +363,7 @@ fn tcp_connect_ms(addr: SocketAddr, timeout: Duration) -> Option<f64> {
     }
 }
 
-fn build_agent(proxy_url: Option<&str>, timeout_secs: u64) -> ureq::Agent {
+pub(crate) fn build_agent(proxy_url: Option<&str>, timeout_secs: u64) -> ureq::Agent {
     static POOL: OnceLock<Mutex<HashMap<(Option<String>, u64), ureq::Agent>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (proxy_url.map(str::to_string), timeout_secs);
@@ -409,7 +409,7 @@ pub fn active_proxy_url(audit: &ProxyAudit) -> Option<String> {
         })
 }
 
-fn extract_cdn_pop(resp: &ureq::Response) -> Option<String> {
+pub(crate) fn extract_cdn_pop(resp: &ureq::Response) -> Option<String> {
     if let Some(ray) = resp.header("cf-ray")
         && let Some((_, pop)) = ray.rsplit_once('-')
         && !pop.is_empty()
@@ -496,7 +496,7 @@ pub fn probe_domain(target: &DomainTarget, proxy: &ProxyAudit) -> DomainProbeRec
     }
 }
 
-fn short_transport_error(msg: &str) -> String {
+pub(crate) fn short_transport_error(msg: &str) -> String {
     if msg.contains("dns") || msg.contains("resolve") || msg.contains("lookup") {
         "DNS 解析失败".into()
     } else if msg.contains("timed out") || msg.contains("Timeout") {
@@ -626,7 +626,7 @@ pub(crate) fn extract_google_gl_country(body: &str) -> Option<String> {
     None
 }
 
-fn read_body_prefix(resp: ureq::Response, max_bytes: usize) -> String {
+pub(crate) fn read_body_prefix(resp: ureq::Response, max_bytes: usize) -> String {
     let mut buf = Vec::with_capacity(max_bytes.min(16 * 1024));
     let _ = resp
         .into_reader()
@@ -636,7 +636,9 @@ fn read_body_prefix(resp: ureq::Response, max_bytes: usize) -> String {
 }
 
 /// Probe Google's internal GeoIP view (`GL` country code) via YouTube & Google homepages.
-fn probe_google_geo_location(proxy_url: Option<&str>) -> (Option<String>, Option<String>, bool) {
+pub(crate) fn probe_google_geo_location(
+    proxy_url: Option<&str>,
+) -> (Option<String>, Option<String>, bool) {
     let agent = build_agent(proxy_url, 6);
     for (source, url) in [
         ("YouTube/Google GL", "https://www.youtube.com/?hl=en"),
