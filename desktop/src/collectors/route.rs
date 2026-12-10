@@ -428,11 +428,12 @@ fn batch_enrich_geo(ips: &[String], proxy_url: Option<&str>) -> HashMap<String, 
     }
 
     let agent = build_agent(proxy_url, 4);
-    let body = serde_json::json!(unique);
+    let body = serde_json::json!(unique).to_string();
     let mut out = HashMap::new();
     if let Ok(resp) = agent
         .post("http://ip-api.com/batch?fields=status,query,countryCode,city,isp,as,lat,lon")
-        .send_json(body)
+        .set("Content-Type", "application/json")
+        .send_string(&body)
         && let Ok(raw) = resp.into_string()
         && let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
     {

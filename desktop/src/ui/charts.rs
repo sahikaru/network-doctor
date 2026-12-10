@@ -2223,11 +2223,19 @@ pub fn route_global_map_chart(
         _ => None,
     };
 
-    let mut service_arcs: Vec<(RouteServiceId, (f32, f32), Hsla, bool, String)> = Vec::new();
+    #[derive(Clone)]
+    struct MapServiceArc {
+        pt: (f32, f32),
+        color: Hsla,
+        active: bool,
+        label: String,
+    }
+
+    let mut service_arcs: Vec<MapServiceArc> = Vec::new();
     for svc in &report.services {
         if let (Some(la), Some(lo)) = (svc.edge_lat, svc.edge_lon) {
             let pt = project_pacific(la, lo);
-            let col = route_service_color(svc.id, svc.severity);
+            let color = route_service_color(svc.id, svc.severity);
             let active = selected.is_none() || selected == Some(svc.id);
             let label = format!(
                 "{} · {}",
@@ -2239,7 +2247,12 @@ pub fn route_global_map_chart(
                     .map(|v| format!("{v:.0}ms"))
                     .unwrap_or_else(|| "--".to_string())
             );
-            service_arcs.push((svc.id, pt, col, active, label));
+            service_arcs.push(MapServiceArc {
+                pt,
+                color,
+                active,
+                label,
+            });
         }
     }
 
@@ -2325,11 +2338,11 @@ pub fn route_global_map_chart(
             }
 
             // 4) Egress -> AI Service Edge arcs
-            for (ix, (_, pt, col, active, _)) in arcs_for_canvas.iter().enumerate() {
-                let p_dst = to_xy(*pt);
+            for (ix, arc) in arcs_for_canvas.iter().enumerate() {
+                let p_dst = to_xy(arc.pt);
                 let lift = 18.0 + (ix as f32) * 14.0;
-                paint_map_arc(window, p_hub, p_dst, lift, *col, *active);
-                paint_map_node(window, p_dst.0, p_dst.1, *col, false);
+                paint_map_arc(window, p_hub, p_dst, lift, arc.color, arc.active);
+                paint_map_node(window, p_dst.0, p_dst.1, arc.color, false);
             }
 
             // 5) Draw local & hub nodes on top
@@ -2396,8 +2409,8 @@ pub fn route_global_map_chart(
         .gap(px(8.0));
 
     let mut svc_strip = h_flex().items_center().gap(px(8.0)).flex_wrap();
-    for (_, _, col, _, label) in service_arcs {
-        svc_strip = svc_strip.child(latency_pill(label, col, mono.clone()));
+    for arc in service_arcs {
+        svc_strip = svc_strip.child(latency_pill(arc.label, arc.color, mono.clone()));
     }
     bottom_pills = bottom_pills.child(svc_strip).child(
         div()
